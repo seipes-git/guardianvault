@@ -214,6 +214,28 @@ Deposit(cross(cur), id)     // 记账 1000，realm 也真有 1000
 
 ---
 
+### F18 · onyx 部署链路（命名空间 / gpao / 打包 / faucet）
+
+**网络**：chain-id `onyx-1`，RPC `https://rpc.onyx.testnets.gno.land:443`（`/status` 实测可达，height 已过 145 万）。
+
+**命名空间是从创世启用的，路径必须带自己的地址。** 链上 `gno.land/r/sys/names/verifier.gno` 包注释原文：
+
+> Two namespace shapes grant deploy authority when enforcement is enabled:
+> 1. PA (personal-address) namespaces — `gno.land/{r,p}/<addr>/*` — the deployer's address string equals the namespace literal. Anyone can deploy under their own address.
+> 2. Registered-name namespaces — `gno.land/{r,p}/<name>/*` — r/sys/users has a (name → addr) mapping …
+
+onyx 在创世时用 `names.Enable` 打开了校验（`misc/deployments/onyx.gno.land/README.md`：`Namespace enforcement: r/sys/names.Enable runs as a genesis MsgCall`）。所以 `gno.land/r/dev/guardianvault` 会被拒，包路径已改为 `gno.land/r/g1rq2w5m…/guardianvault`。
+
+**gpao 不是可选环节。** `contribs/gpao/README.md`：inert 策略下「anyone may submit a package with MsgAddPackage, but it is stored **inert** — not typechecked, not executed, not importable. A package only becomes active once an address in the chain's PkgApprovers param sends MsgEnablePackage」；onyx 的 `pkg_approvers` 只有 gpao 一个地址（`g1yaee4f…`）。所以流程是：提交 → 等 gpao 验证并广播激活 → 再用 `vm/qpkg_json` 确认。
+
+**`addpkg` 的 `-pkgdir` 会带上测试文件。** `gno.land/pkg/keyscli/addpkg.go` 用 `gno.MustReadMemPackage(cfg.PkgDir, cfg.PkgPath, gno.MPUserAll)`，而 `MemPackageType.ExcludeGno` 里 `MPUserAll` 的注释就是 `// include all files.`（`gnovm/pkg/gnolang/mempackage.go:744`）。直接 `-pkgdir .` 会把 `_test.gno` 一起上链：多付押金，且让 gpao 的 typecheck 带上 `testing` 依赖。**必须用只含生产文件的暂存目录**，见 `scripts/deploy.sh`。
+
+**faucet 需要人机验证。** 页面 `https://faucet.gno.land` 是 Faucet Hub（带 reCAPTCHA）；其 onyx 后端 `https://faucet.onyx.testnets.gno.land` 是 JSON-RPC，方法 `drip`，参数 `["<addr>", "<amount>"]`，但裸调返回 `401 unable to verify IP request, invalid number of requests`。**首次领币必须由人在浏览器完成，脚本无法代劳。**
+
+**空账户下的模拟结果**（`scripts/deploy.sh --dry-run`）：交易组装、签名、RPC 全部通过，最后停在 `std.UnknownAddressError: account g1rq2w5m… does not exist`。这说明除余额外链路无误，领到币即可直接提交。
+
+---
+
 ## A 区 · 阻塞项
 
 | # | 问题 | 状态 |
