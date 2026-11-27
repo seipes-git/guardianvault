@@ -193,7 +193,7 @@ GuardianVault 针对的故障是**私钥丢失或不可访问**：助记词没�
 
 这是技术质量分的证据。每条测试断言的是：某个具体攻击路径必须 panic，或者某条合法路径必须成功。
 
-下表 12 条全部已在 `guardianvault_test.gno` 中实现，`gno test -v` 可逐条核对。
+下表 14 条全部已在 `guardianvault_test.gno` 中实现，`gno test -v` 可逐条核对。
 
 | # | 测试                           | 断言                                               | 挡住了什么攻击      |
 | - | ---------------------------- | ------------------------------------------------ | ------------ |
@@ -214,6 +214,10 @@ GuardianVault 针对的故障是**私钥丢失或不可访问**：助记词没�
 | 10 | `TestWithdrawOwnerOnly`         | 非 owner 取款 panic；超额取款 panic                                                               |
 | 11 | `TestExecuteHandsOverOwnership` | `Execute` 成功后 `Owner == BackupAddr`、`Balance == 0`、状态为 `ACTIVE`、守护人已清空                    |
 | 12 | `TestAddGuardianOwnerOnly`      | 非 owner 追加 panic；重复地址 panic；`RECOVERING` 期间追加 panic；追加后 `Threshold` 不变、人数 +1               |
+| 13 | `TestBalanceIsolation`          | 两个金库共存时余额互不影响；从 A 取款不动 B 的账；恢复 B 时只付 B 的余额（realm 合计 400 → 付 300 → 余 40）                 |
+| 14 | `TestSecondRecovery`            | 首次恢复后新 owner 可重配名单与备份地址，第二轮恢复同样成功：`RecoveryCount == 2`、窗口边界仍生效、无上一轮残留               |
+
+第 13、14 条针对的是另一类风险，与前面「单个金库被攻击」不同：**所有金库共用同一个 realm 地址**，链上余额只有一个合计值，因此记账一旦写到合计上，A 金库就能取走 B 金库的钱，而前 12 条测试每条只建一个金库，一条都不会失败。第 14 条则验证恢复后金库仍是可用的——如果重置后不可用，本协议对用户只成立一次，第二次丢失私钥就永久锁死。
 
 第 9、11 条对应写本文档时发现的两个缺陷：未校验的 `windowSecs` 会静默使时间锁失效；重复的守护人地址会让阈值在数学上永远不可达，造成永久死锁。
 
@@ -279,8 +283,8 @@ Balance:     12.5 GNOT
 - §3 的 10 个 crossing 函数全部实现，§4 状态机与 §5 不变量在位。
 - 已在 **onyx-1 真实链上**验证：建库、存款、取款（资金确实划转到目标地址）、追加守护人；以及非 owner 改名单、重复守护人、恢复期间改名单、超额取款、重复投票、非守护人投票、窗口未到期执行 —— 每条都按预期 panic，文案与 §7 一致。
 - 完整恢复流程（发起 → 满票 → 窗口到期 → 移交）在真实链上无法加速：窗口下限是 1 小时，测试网不接受伪造时间。该路径在单元测试中用 `testing.SetContext` 推进区块时间验证通过，不靠人肉等待。
-- §7 的 12 条攻击路径矩阵已全部落地为 `_test.gno`，加冒烟测试共 **13 条**，`gno test -v` 可逐条查看。
-- 做过**变异验证**：故意去掉 `Vote` 的重复投票检查、去掉 `Execute` 的窗口检查，三条测试立刻失败（`TestDuplicateVote`、`TestWindowNotElapsed`、`TestFailedExecuteRollsBack`），改回即恢复全绿。这说明这些测试确实在检验行为，而不是在复述实现。
+- §7 的 14 条用例已全部落地为 `_test.gno`，加冒烟测试共 **15 条**，`gno test -v` 可逐条查看。其中第 13、14 条覆盖的是「多个金库共用 realm 地址」与「恢复后能否再用」，前 12 条各自只建一个金库，测不到这两类问题。
+- 做过**变异验证**：分别去掉 `Vote` 的重复投票检查、`Execute` 的窗口检查、`Execute` 的恢复计数，以及让取款付错金库的余额，六条测试立刻失败（`TestDuplicateVote`、`TestWindowNotElapsed`、`TestFailedExecuteRollsBack`、`TestExecuteHandsOverOwnership`、`TestBalanceIsolation`、`TestSecondRecovery`），改回即恢复全绿。这说明这些测试确实在检验行为，而不是在复述实现。
 
 ## 10. 本地开发与部署
 

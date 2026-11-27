@@ -265,7 +265,7 @@ this protocol keeps a single state axis and declines delayed guardian rotation.
 This is the technical-quality evidence. Each test asserts that a specific
 attack path panics, or that a legitimate path succeeds.
 
-All 12 below are implemented in `guardianvault_test.gno`; run `gno test -v` to
+All 14 below are implemented in `guardianvault_test.gno`; run `gno test -v` to
 see them one by one.
 
 | # | Test | Asserts | Attack neutralised |
@@ -287,6 +287,16 @@ Additional tests beyond the original eight:
 | 10 | `TestWithdrawOwnerOnly` | Non-owner `Withdraw` panics; over-balance `Withdraw` panics |
 | 11 | `TestExecuteHandsOverOwnership` | After a successful `Execute`, `Owner == BackupAddr`, `Balance == 0`, state is `ACTIVE`, guardians cleared |
 | 12 | `TestAddGuardianOwnerOnly` | Non-owner append panics; duplicate address panics; append while `RECOVERING` panics; `Threshold` unchanged and guardian count +1 |
+| 13 | `TestBalanceIsolation` | Two vaults keep independent balances; a withdrawal from A leaves B untouched; recovering B pays only B's balance (realm total 400 → pays 300 → holds 40) |
+| 14 | `TestSecondRecovery` | After the first recovery the new owner reconfigures the set and the backup address, and a second recovery succeeds: `RecoveryCount == 2`, the window boundary still holds, no residue from the previous round |
+
+Tests 13 and 14 target a different class of risk than "one vault gets attacked".
+**Every vault shares the same realm address**, so the chain holds a single
+aggregate balance: if the accounting were written against that aggregate, vault A
+could pay out vault B's funds — and each of the first 12 tests creates only one
+vault, so none of them would fail. Test 14 checks that a vault stays usable after
+a recovery; if the reset left it unusable, the protocol would work exactly once
+per user, and a second lost key would mean permanent loss.
 
 Tests 9 and 11 cover the two defects found while writing this document: an
 unvalidated `windowSecs` can silently disable the timelock, and a duplicate
@@ -364,12 +374,14 @@ Code status:
   cannot be accelerated on a live chain: the minimum window is one hour and the
   testnet does not accept forged timestamps. It is verified in unit tests by
   advancing block time with `testing.SetContext`, rather than by waiting.
-- All 12 attack-path tests from §7 ship as `_test.gno` cases, plus a smoke test —
-  13 in total, each visible via `gno test -v`.
-- **Mutation-tested**: removing the duplicate-vote check in `Vote` and the window
-  check in `Execute` makes three tests fail immediately (`TestDuplicateVote`,
-  `TestWindowNotElapsed`, `TestFailedExecuteRollsBack`), and restoring them turns
-  the suite green again. The tests check behaviour rather than restating the
+- All 14 cases from §7 ship as `_test.gno` code, plus a smoke test — 15 in
+  total, each visible via `gno test -v`.
+- **Mutation-tested**: removing the duplicate-vote check in `Vote`, the window
+  check in `Execute`, or the recovery counter, and paying a payout from the wrong
+  vault, each makes tests fail immediately (`TestDuplicateVote`,
+  `TestWindowNotElapsed`, `TestFailedExecuteRollsBack`, `TestExecuteHandsOverOwnership`,
+  `TestBalanceIsolation`, `TestSecondRecovery`), and restoring them turns the
+  suite green again. The tests check behaviour rather than restating the
   implementation.
 
 ## 10. Development and deployment

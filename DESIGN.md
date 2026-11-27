@@ -100,7 +100,7 @@ guardianvault/
 ├── vault.gno                # 10 个对外 crossing 函数
 ├── render.gno               # Render("") 索引 + Render("<id>") 详情 + 链上版本标记
 ├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
-├── guardianvault_test.gno   # 测试；W4 扩至 README §7 的 12 条矩阵
+├── guardianvault_test.gno   # 测试；W4 扩至 README §7 的 14 条用例
 ├── scripts/deploy.sh        # onyx-1 部署 / 覆盖更新（含暂存目录与被拒原因注释）
 ├── README.md                # 中文工作版
 ├── README.en.md             # 英文投稿底稿
@@ -320,9 +320,10 @@ func Render(path string) string {
 
 | 层 | 内容 | 工具 |
 |---|---|---|
-| 主 | **13 条 `_test.gno`**：README §7 的 12 条攻击矩阵 + 1 条建库存款冒烟。`gno test -v` 可逐条核对 | `gno test` |
-| 变异验证 | 去掉 `Vote` 的重复投票检查、`Execute` 的窗口检查 → 3 条测试立即失败，改回即全绿。**证明测试在检验行为，而不是复述实现** | 手工，2026-11-27 已做 |
-| 辅 | 1 条记账不变量（I1：`sum(Balance) <= 链上余额`）+ 1 条状态不变量（I2/I3） | **尚未实现**，见 §8 |
+| 主 | **15 条 `_test.gno`**：README §7 的 14 条用例 + 1 条建库存款冒烟。`gno test -v` 可逐条核对 | `gno test` |
+| 变异验证 | 去掉 `Vote` 的重复投票检查、`Execute` 的窗口检查与恢复计数、让取款付错金库余额 → 6 条测试立即失败，改回即全绿。**证明测试在检验行为，而不是复述实现** | 手工，2026-11-27 已做 |
+| 跨金库 | `TestBalanceIsolation` 同时建两个不同 owner 的金库，断言各自余额独立、realm 合计 = 内部之和、付款只动被恢复的那一个 | `gno test` + `banker.NewReadonlyBanker()` |
+| 二次恢复 | `TestSecondRecovery` 验证 `Execute` 的重置不是终态：新 owner 可重配名单与目标地址，第二轮仍走完整窗口 | `gno test` |
 | 时间推进 | `testing.GetContext()` → 改 `Time` → `SetContext()`。不用 `SkipHeights`（会重建 Context 清掉调用者，F1） | `testing` |
 | 存款构造 | `testing.IssueCoins(chain.PackageAddress(realmPath), …)` + `testing.SetOriginSend(…)` 两条同时设 | `testing`（F17） |
 | 跨 realm 断言 | panic 必须用 `revive(func(){…})` 捕获，普通 `recover()` 跨不过 realm 边界 | `testing` |

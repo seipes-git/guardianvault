@@ -2,6 +2,7 @@ package vault
 
 import (
 	"chain"
+	"chain/banker"
 	"fmt"
 	"testing"
 	"time"
@@ -74,19 +75,40 @@ func makeVault(cur realm) int {
 
 // fund credits amt ugnot to a vault on behalf of alice.
 //
-// The on-chain balance and the transaction envelope must be set together:
-// Deposit reads the envelope, while a transfer is checked against the balance.
-//
 // Parameters:
 //   - cur: Realm context.
 //   - id: Vault identifier.
 //   - amt: Amount in ugnot.
 func fund(cur realm, id int, amt int64) {
+	fundBy(cur, alice, id, amt)
+}
+
+// fundBy credits amt ugnot to a vault from a given sender.
+//
+// The on-chain balance and the transaction envelope must be set together:
+// Deposit reads the envelope, while a transfer is checked against the balance.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - from: Sender identity.
+//   - id: Vault identifier.
+//   - amt: Amount in ugnot.
+func fundBy(cur realm, from address, id int, amt int64) {
 	coins := chain.NewCoins(chain.NewCoin("ugnot", amt))
 	testing.IssueCoins(chain.PackageAddress(realmPath), coins)
 	testing.SetOriginSend(coins)
-	testing.SetRealm(testing.NewUserRealm(alice)) // must follow SetOriginSend
+	testing.SetRealm(testing.NewUserRealm(from)) // must follow SetOriginSend
 	Deposit(cross(cur), id)
+}
+
+// realmBalance returns the on-chain balance of the realm address. Every vault
+// shares this address, so it is the sum of all vault balances plus any donation
+// sent to the realm directly.
+//
+// Returns:
+//   - int64: Balance in ugnot.
+func realmBalance() int64 {
+	return banker.NewReadonlyBanker().GetCoin(chain.PackageAddress(realmPath), "ugnot")
 }
 
 // advance moves the block time forward by secs seconds. The caller must set the
@@ -508,4 +530,153 @@ func TestAddGuardianOwnerOnly(cur realm, t *testing.T) {
 	RequestRecovery(cross(cur), id)
 	testing.SetRealm(testing.NewUserRealm(alice))
 	expectPanic(t, revive(func() { AddGuardian(cross(cur), id, pool[11]) }), "vault is not active")
+}
+
+// ---- 13. Balance isolation across vaults ----
+
+// TestBalanceIsolation verifies that vaults sharing the realm address keep
+// independent balances: a payout is debited from one vault only, and the funds
+// of the other vault remain intact.
+func TestBalanceIsolation(cur realm, t *testing.T) {
+	fresh()
+
+	// Two vaults with different owners and different guardian sets, which is the
+	// only way to tell whether accounting is per vault or per realm address.
+	testing.SetRealm(testing.NewUserRealm(alice))
+	first := CreateVault(cross(cur), 2, backup, 72*3600, bob, carol)
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	second := CreateVault(cross(cur), 1, alice, 72*3600, bob)
+
+	fundBy(cur, alice, first, 100)
+	fundBy(cur, stranger, second, 300)
+
+	if got := mustGet(first).Balance; got != 100 {
+		t.Fatalf("first balance = %d, want 100", got)
+	}
+	if got := mustGet(second).Balance; got != 300 {
+		t.Fatalf("second balance = %d, want 300", got)
+	}
+	// The realm holds both balances; the vaults must still see only their own.
+	if got := realmBalance(); got != 400 {
+		t.Fatalf("realm balance = %d, want 400", got)
+	}
+
+	// Debiting one vault must not touch the other.
+	testing.SetRealm(testing.NewUserRealm(alice))
+	Withdraw(cross(cur), first, alice, 60)
+	if got := mustGet(first).Balance; got != 40 {
+		t.Fatalf("first balance after withdrawal = %d, want 40", got)
+	}
+	if got := mustGet(second).Balance; got != 300 {
+		t.Fatalf("second balance was touched by a withdrawal from the first vault: %d", got)
+	}
+
+	// Ownership is per vault: the owner of one cannot debit the other.
+	expectPanic(t, revive(func() { Withdraw(cross(cur), second, alice, 10) }), "caller is not the owner")
+
+	// A payout must move exactly the recovered vault's balance, not the aggregate
+	// held at the realm address.
+	testing.SetRealm(testing.NewUserRealm(bob))
+	RequestRecovery(cross(cur), second)
+	Vote(cross(cur), second)
+
+	advance(72*3600 + 1)
+
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	Execute(cross(cur), second)
+
+	if got := mustGet(second).Balance; got != 0 {
+		t.Fatalf("recovered vault balance = %d, want 0", got)
+	}
+	if got := mustGet(first).Balance; got != 40 {
+		t.Fatalf("first balance after the second vault recovered = %d, want 40", got)
+	}
+	if got := realmBalance(); got != 40 {
+		t.Fatalf("realm balance after payout = %d, want 40 (only the first vault's share)", got)
+	}
+	if v := mustGet(first); v.Owner != alice || v.State != ACTIVE {
+		t.Fatalf("first vault affected by recovery of the second: owner=%s state=%v", v.Owner, v.State)
+	}
+}
+
+// ---- 14. Second recovery round ----
+
+// TestSecondRecovery verifies that a vault whose recovery has already executed
+// can be reconfigured by its new owner and recovered again, with the recovery
+// counter advancing and no residue from the first round.
+func TestSecondRecovery(cur realm, t *testing.T) {
+	id := makeVault(cur)
+	fund(cur, id, 100)
+
+	// First round: recovery completes and moves the ownership to backup.
+	testing.SetRealm(testing.NewUserRealm(bob))
+	RequestRecovery(cross(cur), id)
+	Vote(cross(cur), id)
+	testing.SetRealm(testing.NewUserRealm(carol))
+	Vote(cross(cur), id)
+
+	advance(72*3600 + 1)
+
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	Execute(cross(cur), id)
+
+	v := mustGet(id)
+	if v.Owner != backup {
+		t.Fatalf("owner after the first recovery = %s, want backup %s", v.Owner, backup)
+	}
+	if v.RecoveryCount != 1 {
+		t.Fatalf("recoveryCount = %d, want 1", v.RecoveryCount)
+	}
+	firstRecoveredAt := v.LastRecoveredAt
+	if firstRecoveredAt == 0 {
+		t.Fatal("lastRecoveredAt not recorded after the first recovery")
+	}
+
+	// The new owner reconfigures the vault: a different guardian set, a different
+	// threshold and a different destination.
+	testing.SetRealm(testing.NewUserRealm(backup))
+	SetGuardians(cross(cur), id, 2, bob, carol, stranger)
+	SetBackup(cross(cur), id, alice)
+	fundBy(cur, backup, id, 200)
+
+	if v := mustGet(id); v.Balance != 200 || v.Threshold != 2 || len(v.Guardians) != 3 {
+		t.Fatalf("reconfiguration failed: balance=%d threshold=%d guardians=%d", v.Balance, v.Threshold, len(v.Guardians))
+	}
+
+	// Second round: stranger votes because the new set includes him, while carol
+	// does not — a vote from the old configuration alone must not be enough.
+	testing.SetRealm(testing.NewUserRealm(bob))
+	RequestRecovery(cross(cur), id)
+	Vote(cross(cur), id)
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	Vote(cross(cur), id)
+
+	// One second short of the window: still rejected.
+	advance(72*3600 - 1)
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	expectPanic(t, revive(func() { Execute(cross(cur), id) }), "recovery window has not elapsed")
+
+	advance(1)
+	testing.SetRealm(testing.NewUserRealm(stranger))
+	Execute(cross(cur), id)
+
+	v = mustGet(id)
+	if v.Owner != alice {
+		t.Fatalf("owner after the second recovery = %s, want alice %s", v.Owner, alice)
+	}
+	if v.Balance != 0 {
+		t.Fatalf("balance after the second recovery = %d, want 0", v.Balance)
+	}
+	if v.RecoveryCount != 2 {
+		t.Fatalf("recoveryCount = %d, want 2", v.RecoveryCount)
+	}
+	if v.LastRecoveredAt <= firstRecoveredAt {
+		t.Fatalf("lastRecoveredAt = %d, must be later than %d", v.LastRecoveredAt, firstRecoveredAt)
+	}
+	if v.State != ACTIVE || len(v.Guardians) != 0 || v.Threshold != 0 {
+		t.Fatalf("vault not reset after the second recovery: state=%v threshold=%d guardians=%d", v.State, v.Threshold, len(v.Guardians))
+	}
+	if len(v.Votes) != 0 || v.Requestor != address("") || v.RequestedAt != 0 {
+		t.Fatal("recovery residue left behind after the second recovery")
+	}
 }
