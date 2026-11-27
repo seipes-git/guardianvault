@@ -74,10 +74,10 @@ accepts an address as a way of identifying the caller** — only as data.
 
 | Function | Caller | Effect | Constraints |
 |---|---|---|---|
-| `CreateVault(cur, guardians []address, threshold int, backup address, windowSecs int64) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)`; `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
+| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)`; `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)` | anyone | Credit `ugnot` to the vault | Credits only the amount actually attached to the call |
 | `Withdraw(cur, id int, to address, amount int64)` | owner only | Send `ugnot` out of the vault | `ACTIVE` only; `amount > 0`; `amount <= Balance` |
-| `SetGuardians(cur, id int, g []address, m int)` | owner only | Replace guardian set and threshold | `ACTIVE` only; same validation as `CreateVault` |
+| `SetGuardians(cur, id int, threshold int, guardians ...address)` | owner only | Replace guardian set and threshold | `ACTIVE` only; same validation as `CreateVault` |
 | `SetBackup(cur, id int, a address)` | owner only | Replace backup address | `ACTIVE` only; non-zero |
 | `RequestRecovery(cur, id int)` | anyone | Open the recovery window, clear votes | `ACTIVE` only |
 | `Vote(cur, id int)` | guardian only | Add one vote | `RECOVERING` only; caller in guardian set; one vote per guardian; rejected once `len(Votes) >= Threshold` |
@@ -88,6 +88,23 @@ accepts an address as a way of identifying the caller** — only as data.
 destination is already fixed, the threshold and window are already satisfied,
 and the owner has already declined to veto. Without it, a guardian who has
 already voted would have to submit a second transaction just to finish the job.
+
+**Why `guardians` is variadic and must come last.** This is not a style
+preference. `MsgCall` argument conversion only accepts primitive types and
+`[]byte`; a `[]address` parameter fails outright with `unexpected slice type in
+contract arg`. A function written that way is correct on-chain but cannot be
+called by users through `gnokey` or gnoweb at all. As a variadic parameter,
+repeated `-args` map directly onto the list:
+
+```
+gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault \
+  -args 2 -args <backup-address> -args 259200 \
+  -args <guardian-1> -args <guardian-2> -args <guardian-3>
+```
+
+Reads as: threshold 2, backup address, 72-hour window, three guardians.
+Variadic parameters must be last, which is why the guardian list sits at the
+end. Verified against a live local chain; see `OPEN-QUESTIONS.md` F12 / F13.
 
 ### Deliberate omissions
 

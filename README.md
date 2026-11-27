@@ -58,10 +58,10 @@
 
 | 函数                                                                                           | 谁能调     | 作用                                             | 约束                                                                                               |
 | -------------------------------------------------------------------------------------------- | ------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `CreateVault(cur, guardians []address, threshold int, backup address, windowSecs int64) int` | 任何人     | 创建金库，调用者成为 owner                               | `1 <= threshold <= len(guardians)`；守护人 1–10 个；地址不得重复；`backup` 非零；`3600 <= windowSecs <= 2592000` |
+| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | 任何人     | 创建金库，调用者成为 owner                               | `1 <= threshold <= len(guardians)`；守护人 1–10 个；地址不得重复；`backup` 非零；`3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)`                                                                       | 任何人     | 往金库存入 `ugnot`                                  | 只记入本次调用实际附带的金额                                                                                   |
 | `Withdraw(cur, id int, to address, amount int64)`                                            | 仅 owner | 从金库转出 `ugnot`                                  | 仅 `ACTIVE`；`amount > 0`；`amount <= Balance`                                                      |
-| `SetGuardians(cur, id int, g []address, m int)`                                              | 仅 owner | 替换守护人名单与阈值                                     | 仅 `ACTIVE`；校验规则同 `CreateVault`                                                                   |
+| `SetGuardians(cur, id int, threshold int, guardians ...address)`                             | 仅 owner | 替换守护人名单与阈值                                     | 仅 `ACTIVE`；校验规则同 `CreateVault`                                                                   |
 | `SetBackup(cur, id int, a address)`                                                          | 仅 owner | 替换备用地址                                         | 仅 `ACTIVE`；非零地址                                                                                  |
 | `RequestRecovery(cur, id int)`                                                               | 任何人     | 开启恢复窗口，清空票数                                    | 仅 `ACTIVE`                                                                                       |
 | `Vote(cur, id int)`                                                                          | 仅守护人    | 投一票                                            | 仅 `RECOVERING`；须在名单内；每人一票；票数达 M 后拒绝新票                                                            |
@@ -69,6 +69,16 @@
 | `Execute(cur, id int)`                                                                       | 任何人     | 把 `Balance` 付给 `BackupAddr`，所有权移交 `BackupAddr` | `RECOVERING`；票数 ≥ M；`now >= RequestedAt + WindowSecs`                                            |
 
 `Execute` 允许任何人调用是有意为之，且不产生任何权限增量：目的地已锁死、阈值与窗口已满足、主人已经放弃了否决。反过来，如果限定调用者，已经投过票的守护人还得再发一笔交易来收尾。
+
+**为什么 `guardians` 是变参、而且必须排在最后。** 这不是风格选择。`MsgCall` 的参数转换只支持原生类型与 `[]byte`，`[]address` 形式会直接以 `unexpected slice type in contract arg` 失败——也就是说，写成 `[]address` 的函数链上逻辑正确，但用户用 `gnokey` 和 gnoweb 都调不动。改成变参后，重复传入的 `-args` 正好对应变参列表：
+
+```
+gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault \
+  -args 2 -args <backup-address> -args 259200 \
+  -args <guardian-1> -args <guardian-2> -args <guardian-3>
+```
+
+读作：阈值 2、备用地址、窗口 72 小时、守护人三人。变参必须是最后一个参数，所以守护人列表排在末尾。该结论已在本机链上实测，记录见 `OPEN-QUESTIONS.md` F12 / F13。
 
 ### 有意省略的功能
 

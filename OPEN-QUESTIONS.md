@@ -145,6 +145,48 @@ func BuyThing(cur realm, ...) {
 测试网 `onyx-1` 为当前网（2026-09-28 上线，跑主网代码），RPC `https://rpc.onyx.testnets.gno.land:443`。
 主网 `gnoland-1` 已于 2026-09-12 上线，RPC `https://rpc.gno.land:443`，**无水龙头**。故只能用测试网。
 
+### F12 · `MsgCall` **无法**传递 `[]address` 参数（实测，W1 拦下来的设计缺陷）
+
+**结论**：用 `gnokey maketx call`（以及同样走 `MsgCall` 的 gnoweb Run 页面）**不可能**给 `[]address` 形式
+的参数传值。三种写法全部失败，已逐一实测：
+
+| 尝试 | 结果 |
+|---|---|
+| 重复 `-args`（每个地址一个） | `wrong number of arguments in call to CreateVault: want 5 got 6` —— CLI 不会把重复 `-args` 合并成切片，每个 `-args` 就是一个独立参数 |
+| 单个 `-args` 传逗号串 | `unexpected slice type in contract arg` |
+| 单个 `-args` 传 `[]address{...}` 字面量 | 同上，参数解析器只认原生类型、`[N]byte` 与 `[]byte` |
+
+**根因**（源码）：`gno.land/pkg/sdk/vm/keeper.go` 的 `VMKeeper.Call` 对每个 `msg.Args` 调用
+`convertArgToGno(arg, argType)`；而 `convert.go` 的 `case *gno.SliceType` 只接受
+`Elt == gno.Uint8Type`，其余一律 `panic("unexpected slice type in contract arg")`。
+
+**影响**：冻结接口里的 `CreateVault(cur, guardians []address, …)` 与
+`SetGuardians(cur, id, guardians []address, threshold)` **用户根本调不动** ——
+这是"链上正确、但没人能调用"的缺陷，属于资格死线级别的问题（评委打开 gnoweb 点不动）。
+
+**→ 已处置（2026-11-27，用户拍板方案 A）**：改为变参并把守护人列表挪到签名末尾。
+新签名为 `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int`
+与 `SetGuardians(cur, id int, threshold int, guardians ...address)`。
+行为不变，仅参数顺序与形态改变；README 中英接口表已同步。变参可行性见 F13。
+
+**官方怎么处理**：`examples/gno.land/r/demo/disperse` 同时提供 `DisperseUgnot(cur, addresses []address, …)`
+与 `DisperseUgnotString(cur, addresses string, amounts string)`，后者按逗号切分再转调前者。
+即：`[]address` 版本只给链上 realm 之间组合调用，人类可调的是字符串版本。
+
+### F13 · 变参 `...address` 可以被 `MsgCall` 传入（实测通过，是 F12 的正解）
+
+同一份 `keeper.go` 里有 `hasVarg` 分支：若是变参函数，则从**最后一个参数的切片元素类型**逐个转换
+`msg.Args`，因此重复 `-args` 正好对应变参列表。
+
+实测：`func ProbeVariadic(cur realm, threshold int, guardians ...address) int`，
+命令 `… -func ProbeVariadic -args 1 -args <g1> -args <g1> -args <g1>` → `OK!`，
+`vm/qeval` 返回 `(301 int)`，即 `len(guardians)=3`、`threshold=1` 均正确。
+
+官方先例：`examples/gno.land/r/sys/params/unlock.gno` 的
+`ProposeAddUnrestrictedAcctsRequest(cur realm, addrs ...address)`。
+
+**代价**：变参必须是最后一个参数，所以守护人列表必须挪到签名末尾。
+
 ---
 
 ## A 区 · 阻塞项
@@ -184,6 +226,7 @@ func BuyThing(cur realm, ...) {
 | D4 | `Execute` 把所有权移交 `BackupAddr`，清空守护人，记录 `RecoveryCount` | 否则金库最终归一个已知丢失的私钥所有，余额为零，且无法重新登记 | 已确认 |
 | D5 | `Render` 分两视图：`""` 为索引，`"<id>"` 为详情 | 原规格只描述了详情视图，没说 `path` 里装什么 | 已确认 |
 | D6 | v1 不做 GRC20、不做所有权转移、不做守护人变更延迟 | 控范围。三项都写进 README §3 作为「显式省略」，而不是含糊带过 | 已确认（2026-11-27） |
+| D7 | `CreateVault` / `SetGuardians` 的守护人列表改为**变参且置于末尾** | `MsgCall` 传不了 `[]address`（F12），原签名用户与评委都调不动。变参已实测可用（F13），函数数量仍为 9 个 | 已确认（2026-11-27） |
 
 ### D6 的口径（用户原话，作为范围定义，不再讨论）
 
