@@ -1,0 +1,319 @@
+# GuardianVault 技术设计（草案 v0.1）
+
+> 状态：待拍板。本文档回答「技术栈、架构、数据结构、大致实现」四件事。
+> 依据：README.md（规格书，接口已冻结）+ OPEN-QUESTIONS.md（已核实事实 F1–F11）。
+> 编写日期：2026-11-27
+
+---
+
+## 1. 从 Gno 现实得来的三条硬约束
+
+这三条不是选择，是平台事实。它们直接决定了架构长什么样。
+
+### 约束一：收款只能「推」，不能「拉」
+
+`chain/banker` 源码确认：`SendCoins(from, to, amt)` 要求 `from == 本 realm 地址`，没有任何 `transferFrom` 式的拉取。
+用户存款的唯一方式是发交易时附带 `-send`，钱落到 realm 地址。
+
+### 约束二：读「本次到账金额」必须 `IsUserCall()` 与 `OriginSend()` 成对使用
+
+安全指南 §5.5 与 Effective Gno 都明确点名：`unsafe.OriginSend()` 返回的是**原始交易的信封**，不是本 realm 实收。
+若中间隔了一个包装合约或 `maketx run` 的临时 realm，信封金额可能已被中间人吃掉，而 `OriginSend()` 依然显示全额。
+
+成对写法（缺一半就破）：
+
+```gno
+if !cur.Previous().IsUserCall() { panic("deposit must be a direct EOA call") }
+amt := unsafe.OriginSend().AmountOf("ugnot")
+```
+
+- 只用 `OriginSend()` 不加守卫 → 金额是假的。
+- 只用守卫不读金额 → 用户可以白嫖。
+- 用 `IsUser()` 而不是 `IsUserCall()` → `IsUser()` 也接受 `MsgRun` 临时 realm，守卫失效。
+
+> **与安全指南 §5.8 的表面冲突**：§5.8 说「凡声明了 crossing 函数又 import `chain/runtime/unsafe` 的 realm 都是红旗」。
+> 但 §5.5 与 Effective Gno 又要求用 `unsafe.OriginSend()` 核验付款。
+> 裁定：`unsafe` 只用于读信封金额，**绝不用于取身份**（身份永远来自 `cur.Previous()`）；import 集中在一个文件并写注释说明用途。
+
+### 约束三：所有金库共用一个 realm 地址
+
+因此 `banker.GetCoin(realmAddr, "ugnot")` 是全部金库的合计，无法区分单个 vault。
+**内部 `Balance int64` 记账不是优化，是唯一正确做法。**
+
+推论（必须写进代码注释和测试）：
+
+- 一个 vault 的记账错误会污染全部金库，因为钱在同一个池子里。
+- 不变量只能写成 `sum(Balance) <= 链上余额`，永远不可能写成 `==`：任何人都能往 realm 地址打钱而不走 `Deposit`。
+
+---
+
+## 2. 一条实现红线：`RealmSend` banker 是不可撤销授权
+
+`chain/banker/banker.gno` 源码注释原文：
+
+> minting a banker is an IRREVOCABLE grant of spending authority over that address. Passing a realm value to code you do not fully trust is therefore equivalent to handing over that authority permanently.
+
+`BankerTypeRealmSend` 能被持久化、能跨交易使用、没有过期与撤销。**谁拿到它，谁就能花掉 realm 地址上所有金库的钱。**
+
+因此：
+
+| 红线 | 说明 |
+|---|---|
+| R1 | `RealmSend` banker 必须即用即弃，**绝不存入状态、绝不作为参数传给自己 realm 之外的代码** |
+| R2 | 绝不把 `cur` 传给任何外部回调或接口实现 |
+| R3 | `Render` 等只读路径一律用 `banker.NewReadonlyBanker()`（无需 realm 权能），不用 `RealmSend` |
+
+例外：`BankerTypeOriginSend` 不可持久化（构造时携带 realm 值，持久化过程会拒绝），所以它是安全的，但我们不需要它——`Deposit` 用 `OriginSend()` 读数即可。
+
+---
+
+## 3. 技术栈
+
+| 层 | 选择 | 理由 |
+|---|---|---|
+| 语言 | Gno（`gnomod.toml`，`gno = "0.9"`） | 平台唯一选项；版本在装完工具链后钉死（B1） |
+| 托管形态 | **单个 realm**，无 pure package | 数据面只有一份，拆包只会增加跨包暴露面 |
+| 外部依赖 | **零**。只用 `chain` / `chain/banker` / `chain/runtime` / `chain/runtime/unsafe` / `time` / `strconv` / `strings` | 参赛项目要能被评委一眼读完；引三方库等于要求评委也去读那个库 |
+| 状态持久化 | 包级未导出变量 `var vaults []*Vault` | Gno 自动持久化包级变量；未导出满足封装要求 |
+| 用户界面 | `Render(path string) string` 输出 Markdown | gnoweb 直接渲染，零前端 |
+| 测试 | `_test.gno` 单元测试为主 | 稳定 API；filetest 是内部工具，官方明示 API 不稳定 |
+| 本地验证 | `gno fmt` / `gno lint` / `gno test` / `gnodev` | 官方三件套 |
+| 部署 | `onyx-1` 测试网，`gnokey maketx addpkg` | 主网无水龙头，只能测试网 |
+| 版本控制 | Git，公开仓库 | 硬性提交要求 |
+
+### 不引入的东西（并说明为什么）
+
+- **不加 `avl.Tree` / `gno.land/p/nt/avl`**：金库数量是个位数，`[]*Vault` 按索引导航足够；引入树只会增加依赖与出错面。
+- **不加 GRC20**：v1 范围外（README §3）。
+- **不做前端、不做 API 服务**：`Render` 就是界面。这是「用户吸引力 20%」的落点，也是一致性最强的方案。
+
+---
+
+## 4. 架构
+
+### 4.1 文件划分
+
+```
+guardianvault/
+├── gnomod.toml              # gno = "0.9"；module gno.land/r/<addr>/guardianvault
+├── guardianvault.gno        # 类型、状态、不变量、内部辅助函数
+├── vault.gno                # 8 个对外 crossing 函数
+├── render.gno               # Render("") 索引 + Render("<id>") 详情
+├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
+├── guardianvault_test.gno   # 11 条测试
+├── README.md                # 中文工作版
+├── README.en.md             # 英文投稿底稿
+└── OPEN-QUESTIONS.md        # 技术事实与决策记录
+```
+
+拆 4 个源码文件的理由：`payment.gno` 隔离 `unsafe`，让「唯一合法使用点」在评审时一眼可见；`vault.gno` 是状态机本体，短而完整，便于逐行核对；`guardianvault.gno` 只放数据与不变量。
+
+### 4.2 分层与调用方向
+
+```
+Render（只读，Readonly banker）
+   ↑
+对外 crossing 函数（vault.gno）—— 唯一鉴权点
+   ↑
+内部辅助（guardianvault.gno）：mustGet / requireOwner / validateGuardians / requireRecovering
+   ↑
+payment.gno —— 收：IsUserCall + OriginSend；付：RealmSend 即用即弃
+```
+
+规则：**鉴权只在 crossing 函数入口做一次**，内部辅助函数只做断言不做身份推导。这样「谁能干什么」集中在 8 个函数的开头，评审可逐条对照 README §3 的表格。
+
+---
+
+## 5. 数据结构
+
+```gno
+type VaultState int
+
+const (
+    ACTIVE VaultState = iota
+    RECOVERING
+)
+
+// Vault 在 /r/ 声明，任何公开边界都不以指针形式返回
+type Vault struct {
+    ID           int
+    Owner        address
+    BackupAddr   address
+    Guardians    []address
+    Threshold    int
+    WindowSecs   int64
+    Balance      int64      // ugnot，内部记账
+
+    State        VaultState
+    Requestor    address
+    RequestedAt  int64      // unix 秒，来自 time.Now().Unix()
+    Votes        []address
+
+    RecoveryCount   int
+    LastRecoveredAt int64
+}
+
+var (
+    vaults []*Vault   // 未导出；ID == 索引
+)
+```
+
+### 5.1 为什么 `ID == 索引`
+
+`vaults` 只增不删（`Execute` 不删除金库，只重置），所以 `vaults[id]` 恒成立，`mustGet` 只需一次边界检查。省掉一张 map，也省掉「map 与 slice 不一致」这类状态 bug。
+
+### 5.2 不变量（写进注释，并用测试固定）
+
+| # | 不变量 | 何时检查 |
+|---|---|---|
+| I1 | `sum(v.Balance) <= banker.GetCoin(realmAddr,"ugnot")` | 测试中（不能写成 `==`，见约束三） |
+| I2 | `v.State == RECOVERING` ⟺ `v.RequestedAt > 0` | 测试中 |
+| I3 | `ACTIVE` ⟹ `len(v.Votes) == 0` | 测试中 |
+| I4 | `len(v.Votes) <= v.Threshold` 且 `Votes ⊆ Guardians` | 测试中 |
+| I5 | `Guardians` 去重、长度 1–10；`1 <= Threshold <= len(Guardians)`（新建/改名单时） | 入口处强制 |
+| I6 | `3600 <= WindowSecs <= 2592000` | 创建时强制 |
+
+---
+
+## 6. 关键实现骨架
+
+以下为草案，变量名与调用形式以装完工具链后的实测版本为准。
+
+### 6.1 收款（payment.gno）
+
+```gno
+// 唯一的 unsafe 使用点：只读信封金额，不取身份。
+func receivedUgnot(cur realm) int64 {
+    if !cur.Previous().IsUserCall() {
+        panic("payment must come from a direct EOA call")
+    }
+    return unsafe.OriginSend().AmountOf("ugnot")
+}
+```
+
+### 6.2 付款（payment.gno）
+
+```gno
+func payUgnot(cur realm, to address, amount int64) {
+    b := banker.NewBanker(banker.BankerTypeRealmSend, cur) // 即用即弃，不得外传
+    b.SendCoins(cur.Address(), to, chain.Coins{chain.NewCoin("ugnot", amount)})
+}
+```
+
+### 6.3 Deposit
+
+```gno
+func Deposit(cur realm, id int) {
+    if !cur.IsCurrent() { panic("spoofed realm") }
+    v := mustGet(id)
+    amt := receivedUgnot(cur)          // 内含 IsUserCall 守卫
+    if amt <= 0 { panic("no ugnot sent") }
+    v.Balance += amt
+}
+```
+
+### 6.4 Withdraw
+
+```gno
+func Withdraw(cur realm, id int, to address, amount int64) {
+    if !cur.IsCurrent() { panic("spoofed realm") }
+    v := mustGet(id)
+    requireOwner(cur, v)
+    if v.State != ACTIVE { panic("vault not active") }
+    if !to.IsValid() { panic("invalid destination") }
+    if amount <= 0 || amount > v.Balance { panic("bad amount") }
+    v.Balance -= amount
+    payUgnot(cur, to, amount)
+}
+```
+
+### 6.5 Vote（身份派生的样板）
+
+```gno
+func Vote(cur realm, id int) {
+    if !cur.IsCurrent() { panic("spoofed realm") }
+    caller := cur.Previous().Address()   // 唯一身份来源，不接受地址参数
+    v := mustGet(id)
+    if v.State != RECOVERING { panic("vault not recovering") }
+    if !v.isGuardian(caller) { panic("not a guardian") }
+    if v.hasVoted(caller) { panic("already voted") }
+    if len(v.Votes) >= v.Threshold { panic("enough votes already") }
+    v.Votes = append(v.Votes, caller)
+}
+```
+
+### 6.6 Execute（终态迁移）
+
+```gno
+func Execute(cur realm, id int) {
+    if !cur.IsCurrent() { panic("spoofed realm") }
+    v := mustGet(id)
+    if v.State != RECOVERING { panic("vault not recovering") }
+    if len(v.Votes) < v.Threshold { panic("threshold not reached") }
+    if time.Now().Unix() < v.RequestedAt+v.WindowSecs { panic("window not elapsed") }
+
+    amt := v.Balance
+    v.Balance = 0
+    v.Owner = v.BackupAddr
+    v.Guardians = nil
+    v.Threshold = 0
+    v.Votes = nil
+    v.Requestor = ""
+    v.RequestedAt = 0
+    v.State = ACTIVE
+    v.RecoveryCount++
+    v.LastRecoveredAt = time.Now().Unix()
+
+    if amt > 0 {
+        payUgnot(cur, v.BackupAddr, amt)
+    }
+}
+```
+
+顺序说明：先改状态再付款。任何一步 panic 都会让整笔交易回滚，所以「先扣账后转账」不会产生半成品状态；而反过来（先转账后记状态）一旦在中间 panic，同样回滚。两种顺序等价，选前者是为了让记账逻辑集中在一处。
+
+### 6.7 Render
+
+```gno
+func Render(path string) string {
+    rb := banker.NewReadonlyBanker()   // 只读无需 realm 权能
+    if path == "" { return renderIndex(rb) }
+    n, err := strconv.Atoi(path)
+    if err != nil || n < 0 || n >= len(vaults) { return "not found" }
+    return renderVault(rb, vaults[n])
+}
+```
+
+---
+
+## 7. 测试策略
+
+| 层 | 内容 | 工具 |
+|---|---|---|
+| 主 | 11 条 `_test.gno`，覆盖 README §7 全部攻击路径 | `gno test` |
+| 辅 | 1 条记账不变量测试（I1）+ 1 条状态不变量测试（I2/I3） | `gno test` |
+| 时间推进 | `testing.GetContext()` 取上下文 → 改 `Time` → `SetContext()` 写回。**不用 `SkipHeights`**，因为它会重建 Context 把调用者清零（F2） | `testing` |
+| 存款构造 | `testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 两条同时设，保证「链上余额」与「信封」一致 | `testing`（待验证，见 A6） |
+| 可选 | 1 条 filetest 用 `SEND:` 指令走真实转账路径，作为对单元测试的交叉验证 | `gno test`（filetest API 不稳定，只作加分项） |
+
+### 测试辅助函数草案
+
+```gno
+func asUser(addr address) { testing.SetOriginCaller(addr) }
+
+func advance(secs int64) {
+    ctx := testing.GetContext()
+    ctx.Time = ctx.Time.Add(time.Duration(secs) * time.Second)
+    testing.SetContext(ctx)
+}
+```
+
+---
+
+## 8. 待拍板
+
+| # | 问题 | 选项 | 我的倾向 |
+|---|---|---|---|
+| T1 | 工具链版本策略 | (a) 跟最新 release tag，钉死 (b) 跟 master | (a) 可复现，评委能跑起来 |
+| T2 | 现在装工具链吗 | 装 / 等设计再定 | 装。A2 已清，剩下的都是编码细节，不装无法验证 |
+| T3 | 文件拆分粒度 | 4 个源码文件（本文 §4.1）/ 单文件 | 4 个。`payment.gno` 隔离 unsafe 对评审是加分 |

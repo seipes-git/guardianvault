@@ -1,0 +1,194 @@
+# 待确认问题清单（OPEN-QUESTIONS）
+
+两份清单。**A 区**在写代码之前必须有答案。**B 区**在对应阶段之前解决即可，不阻塞骨架。
+
+> **2026-11-27 更新：A 区除 A6 外全部解决（F1–F11，均附源码原文）。A6 属实现细节，不阻塞设计定稿。**
+> 技术设计草案见 `DESIGN.md`。
+
+---
+
+## 已核实事实（2026-11-27，源码级，可直接引用）
+
+查证来源：`docs.gno.land` 当前文档 + `github.com/gnolang/gno` master 源码。
+每条都附了原文，后续改动若与此冲突，以重新查证为准。
+
+### F1 · 测试环境能精确控制时间，`windowSecs` 方案成立 ✅
+
+`gnovm/tests/stdlibs/testing/context_testing.gno` 原文：
+
+```gno
+func SkipHeights(count int64) {
+	ctx := GetContext()
+	toHeight := ctx.Height + count
+	toTime := ctx.Time.Add(time.Duration(count*5) * time.Second)
+	SetContext(Context{Height: toHeight, Time: toTime})
+}
+```
+
+结论：`testing.SkipHeights(n)` 同时推进高度 n 与时间 5n 秒。**原先担心的「窗口期不可测」不成立。**
+
+### F2 · 更关键：可以不经 SkipHeights，直接改写上下文时间
+
+`testing` 包公开了 `Context` 结构体与读写函数（同文件）：
+
+```gno
+type Context struct {
+	CurrentRealm runtime.Realm
+	OriginCaller address
+	OriginSend   chain.Coins
+	OriginSpend  chain.Coins
+	ChainID      string
+	Height       int64
+	Time         time.Time
+}
+
+func GetContext() Context
+func SetContext(ctx Context)
+func SetHeight(height int64)
+```
+
+因此测试里可以直接：
+
+```gno
+ctx := testing.GetContext()
+ctx.Time = ctx.Time.Add(72 * time.Hour)   // 精确跳到窗口期满
+ctx.Height += 51840
+testing.SetContext(ctx)
+```
+
+**⚠ 陷阱（务必记住）：`SkipHeights` 内部是 `SetContext(Context{Height:…, Time:…})`，重新构造一个 Context，其余字段全为零值。调用它会把 `OriginCaller`、`CurrentRealm`、`ChainID` 一并清空。** 所以要么「先 SkipHeights，再设调用者」，要么直接用 F2 的 GetContext/SetContext 改字段。选后者，因为不破坏上下文。
+
+### F3 · 时间源确认是区块时间，不是墙上时钟
+
+`gnovm/stdlibs/time/time.go` 原文：
+
+```go
+func X_now(m *gno.Machine) (sec int64, nsec int32, mono int64) {
+	if m == nil || m.Context == nil { return 0, 0, 0 }
+	ctx := execctx.GetContext(m)
+	return ctx.Timestamp, int32(ctx.TimestampNano), ctx.Timestamp*int64(time.Second) + ctx.TimestampNano
+}
+```
+
+结论：`time.Now()` 读的是执行上下文里的区块时间戳。测试里 `ctx.Time` 改了什么，`time.Now()` 就看到什么。A5 同时解决。
+
+### F4 · 测试侧的调用者/身份构造 API（解决 A3、A4）
+
+`testing` 包公开：`SetOriginCaller`、`SetOriginSend`、`SetOriginSpend`、`SetRealm`、`NewUserRealm(addr)`、`NewCodeRealm(pkgPath)`、`IssueCoins(addr, coins)`、`MakeRealm(addr, pkgPath, prev)`、`OriginRealm()`。
+
+`MakeRealm` / `OriginRealm` 的源码注释明确写了它们的用途——**专门为断言 `Previous()` 构造 cur 链**：
+
+```
+// aliceRealm := testing.MakeRealm(alice, "", testing.OriginRealm())
+// crossed := testing.MakeRealm(crypto.AddressFromPkgPath(p), p, aliceRealm)
+// o.OwnedByPrevious(0, crossed)   // observes Previous() == aliceRealm
+```
+
+这同时反证了 `realm.Previous()` 在当前版本仍存在，是本项目身份派生模型的可用基础。
+
+### F5 · 测试函数签名确认，且子测试支持 crossing 形式
+
+`counter_test.gno` 实测通过的形式：`func TestIncrement(cur realm, t *testing.T)`。
+`testing.T.Run` 的签名分派支持 `func(*T)` 与 `func(realm, *T)` 两种，后者继承父测试的 `cur`。
+
+### F8 · 收款只能「推」，不能「拉」（解决 A2 的一半）
+
+`chain/banker/banker.gno` 源码：`SendCoins(from, to, amt)` 内有 `if b.pkgAddr != from { panic(...) }`。
+Effective Gno 原文更直接：
+
+> **Pulling coins from the caller** — **not possible** in current gno. Every `banker.SendCoins(from, to, amt)` requires `from == pkgAddr` (your own realm's address); there is no ERC-20-style `transferFrom`. Payment flow is push-only via `-send`.
+
+结论：用户存款只能靠交易附带 `-send`，钱落到 realm 地址。没有任何「从调用者账户划扣」的能力。
+
+### F9 · 读「本次到账金额」的正确写法（解决 A2 的另一半）
+
+Effective Gno 与安全指南 §5.5 给出成对模式，且**明确指出只用 `IsUser()` 是错的**：
+
+```gno
+func BuyThing(cur realm, ...) {
+    if !cur.Previous().IsUserCall() {  // GOOD；IsUser() 是 BAD
+        panic("must be called directly by an EOA")
+    }
+    if unsafe.OriginSend().AmountOf("ugnot") != price {
+        panic("wrong payment amount")
+    }
+}
+```
+
+原因（原文要点）：`unsafe.OriginSend()` 返回**原始交易信封**，不是本 realm 实收。中间若隔了包装 realm 或 `maketx run` 的临时 realm，信封金额可能已被中间人吃掉；而 `IsUser()` 同时接受 `IsUserCall()`（纯 EOA）与 `IsUserRun()`（临时 realm），所以守卫失效。`IsUserCall()` 只在 `cur.Previous().PkgPath() == ""` 时为真，此时金币**保证**已落到本 realm 地址。
+
+**与 §5.8 的表面冲突及裁定**：§5.8 说「声明了 crossing 函数又 import `chain/runtime/unsafe` 即红旗」，但 §5.5 要求用 `unsafe.OriginSend()`。裁定：`unsafe` 仅用于读信封金额，绝不用于取身份；import 集中到单独文件 `payment.gno` 并注释。
+
+### F10 · `RealmSend` banker 是永久授权 —— 实现红线
+
+`banker.gno` 源码注释原文：
+
+> minting a banker is an IRREVOCABLE grant of spending authority over that address. Passing a realm value to code you do not fully trust is therefore equivalent to handing over that authority permanently.
+
+`BankerTypeRealmSend` 可持久化、可跨交易、无过期无撤销。**谁持有它，谁就能花掉 realm 地址上全部金库的钱。**
+例外：`BankerTypeOriginSend` 因构造时携带 `rlm`（realm 值）而**不可持久化**，是安全的。
+另：`NewBanker` 内部要求 `rlm.IsCurrent()`，所以必须传 `cur`，不能传 `cur.Previous()`。
+
+### F11 · `OnSend`/授权类细节：`NewReadonlyBanker()` 无需 realm 权能
+
+`BankerTypeReadonly` 不能通过 `NewBanker` 构造（会 panic），必须用 `banker.NewReadonlyBanker()`。
+只读路径（`Render`）应使用它，避免在非 crossing 函数里需要 realm 句柄。
+
+### F6 · `std` 包在当前 master 已不在 stdlibs 中，相关能力拆到 `chain/*`
+
+交接文档 §5.5 的示例用 `cur.Previous().Address()`（语言层，仍有效）；但**测试辅助函数不再挂在 `std` 下**。
+当前 `chain` 系包：`chain`（Emit、Coin/Coins、CoinDenom）、`chain/runtime`（AssertOriginCall、ChainID、ChainHeight）、`chain/banker`（四种 BankerType、GetCoins/GetCoin/SendCoins/IssueCoin/RemoveCoin）、`chain/markdown`。
+旧的 `std.TestSetOrigCaller` 一类别名已改为 `testing.SetOriginCaller` 等。**凡是引用 `std.*` 的旧代码与旧文档，一律按此换算。**
+
+### F7 · 网络事实确认（交接文档正确）
+
+测试网 `onyx-1` 为当前网（2026-09-28 上线，跑主网代码），RPC `https://rpc.onyx.testnets.gno.land:443`。
+主网 `gnoland-1` 已于 2026-09-12 上线，RPC `https://rpc.gno.land:443`，**无水龙头**。故只能用测试网。
+
+---
+
+## A 区 · 阻塞项
+
+| # | 问题 | 状态 |
+|---|---|---|
+| A1 | 测试能否推进区块时间 | **已解决**（F1/F2）。可直接精确设定 `ctx.Time`，`windowSecs` 设计无需改动 |
+| A2 | realm 如何接收原生 `ugnot`、如何读取本次附带金额 | **已解决**（F8/F9）。推模式收款 + `IsUserCall()` 与 `OriginSend()` 成对；付款用 `RealmSend` banker，`from` 必须为本 realm 地址 |
+| A3 | `cur.Previous()` 与 `IsUserCall()` 确切语义 | **已解决**（F4/F9）。`cur.Previous().PkgPath() == ""` 即纯 EOA；跨 realm 调用时 PkgPath 非空。身份永远从 `cur.Previous()` 派生 |
+| A4 | 测试里模拟不同调用者 | **已解决**（F4）：`SetOriginCaller` + `SetRealm`，或 `MakeRealm` 显式构造 cur 链 |
+| A5 | `RequestedAt` 的时间源 | **已解决**（F3）：`time.Now()` 即区块时间，测试可控 |
+| A6 | 单元测试里如何让「链上余额」与「OriginSend 信封」一致 | **开放**。拟定：`testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 同时设。判据：存 100 后 `Withdraw` 100 能成功、`Withdraw` 101 报错——若只设信封不设余额，第二步不会报错，可据此分辨 |
+
+> **A2 的额外收获（写代码前必须记住）**：同一 realm 的所有 vault 共用**一个 realm 地址**。因此绝不能靠 `banker.GetCoins(realmAddr)` 区分各 vault 的余额——内部 `Balance int64` 记账不是可选优化，而是唯一正确做法。这反过来验证了 §5 的数据模型。
+
+## B 区 · 非阻塞项 —— 对应阶段前决定
+
+| # | 问题 | 当前立场 |
+|---|---|---|
+| B1 | 工具链确切版本（`gno version` 输出） | 交接文档同时出现 `0.9` 与 `v1.8.0` 两种说法。装完立刻钉版本，按实际版本调整 `gnomod.toml` |
+| B2 | 当前版本部署命令是否仍为 `addpkg` | 暂按交接文档假定。部署时以 `gnokey` 帮助输出为准 |
+| B3 | Gno 里零地址的比较写法 | 需要一个确定表达式，不许自己发明 |
+| B4 | 存储押金与 realm 体积 | 约 100 ugnot/字节。首次构建后实测；若体积偏大，先精简注释，别等押金变成负担 |
+| B5 | `gno mod init` 是否仍是当前建包方式 | 目录里见到 `gnomod.toml` 与 `gnowork.toml` 并存，master 有模块化调整。建包时以 `gno mod --help` 为准 |
+
+---
+
+## 设计决策（已确认）
+
+这些相对原始交接文档改动了接口。
+
+| # | 决策 | 理由 | 状态 |
+|---|---|---|---|
+| D1 | 新增 `Withdraw(cur, id, to, amount)`，仅 owner、仅 `ACTIVE` | 原接口**除了「假装丢私钥走恢复」之外没有任何取款路径**。只能靠恢复才能取空的金库，不是钱包 | 已确认 |
+| D2 | `windowSecs` 下限 1 小时、上限 30 天 | 原接口对 `windowSecs` 不做任何校验。设成 0 会让第③层的时间锁整体失效，把否决权变成与守护人的竞速 | 已确认 |
+| D3 | 守护人名单非空、至多 10 个、不得重复 | 名单有重复且 `threshold` 高于**去重后**人数时，恢复在数学上永远不可达——一次永久、无声的死锁 | 已确认 |
+| D4 | `Execute` 把所有权移交 `BackupAddr`，清空守护人，记录 `RecoveryCount` | 否则金库最终归一个已知丢失的私钥所有，余额为零，且无法重新登记 | 已确认 |
+| D5 | `Render` 分两视图：`""` 为索引，`"<id>"` 为详情 | 原规格只描述了详情视图，没说 `path` 里装什么 | 已确认 |
+| D6 | v1 不做 GRC20、不做所有权转移、不做守护人变更延迟 | 控范围。三项都写进 README §3 作为「显式省略」，而不是含糊带过 | 已确认（2026-11-27） |
+
+### D6 的口径（用户原话，作为范围定义，不再讨论）
+
+> 私钥泄露本来这就是最危险的事情，我们项目只负责用户不记得自己的私钥、无法登录对应钱包的情况。
+
+落到文档上：**靶心场景 = 私钥丢失 / 遗忘 / 不可访问，此时没有对手。私钥被盗属于另一个对手模型，明确范围外。**
+README 已据此把原「威胁模型」一节改写为 §6「适用边界」，并在 §1 加范围声明。此口径同时是「不做守护人变更延迟生效」的正当理由。
+

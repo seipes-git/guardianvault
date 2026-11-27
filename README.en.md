@@ -1,0 +1,309 @@
+# GuardianVault
+
+> **Status: English submission draft.** The Chinese working version in
+> `README.md` is authoritative during development. At submission time this file
+> becomes `README.md` and the Chinese version is archived as `README.zh-CN.md`.
+> Keep both in sync after any design change.
+
+**A social-recovery vault for Gno.land.** Register a set of guardians and one
+pre-committed backup address. If you lose your key, your guardians can move the
+funds — but only to that backup address, only after a 72-hour public countdown,
+and only if you do not veto it first.
+
+---
+
+## 1. The problem
+
+A self-custody wallet has one failure mode with no recovery path: losing the key.
+Existing answers are all bad in different ways.
+
+| Approach | Failure mode |
+|---|---|
+| Write the seed phrase down | Physical theft, fire, loss. And it is a single point of failure, not a redundancy. |
+| Custodial exchange | You no longer self-custody. The custodian is the new single point of failure. |
+| Multisig | Protects against *theft*, not against *loss*. If you hold one of N keys and lose it, the remaining keys are usually not enough by design. |
+
+Multisig and social recovery are two halves of the same problem. Multisig stops
+someone taking your money. Social recovery gets your money back after you lose
+access to it. This project builds the second half.
+
+The trust requirement is asymmetric, and that is what makes it tractable: the
+guardians must be able to *help you*, and must be structurally unable to *rob you*.
+
+**Scope: this protocol handles "locked out", not "robbed".** The target scenario
+is an owner who has lost or can no longer access the key, in which case nobody
+else holds it. A stolen key is a different adversary model and is explicitly out
+of scope — see §6.1 for the reasoning and the consequences. Keeping those two
+apart is the precondition for the single-track state machine below.
+
+---
+
+## 2. Trust model
+
+Three roles, three different powers.
+
+| Role | Can do | Cannot do |
+|---|---|---|
+| **Stranger** | Open a recovery request, starting a public countdown | Move a single coin |
+| **Guardian** | Vote to move funds, once the owner is unresponsive | Choose the destination. Redirect funds anywhere else. Override the owner's veto |
+| **Owner** | Veto any recovery with one transaction | — (the owner is the highest authority) |
+
+Four layers, each blocking a different attack:
+
+| Layer | Mechanism | Blocks |
+|---|---|---|
+| 1. Destination is closed | Recovery can only pay `BackupAddr`, fixed at registration, immutable while recovering | Colluding guardians paying themselves |
+| 2. Owner veto | `CancelRecovery` works at any moment inside the window | A malicious recovery while the key is still in hand |
+| 3. Threshold **and** timelock | Needs M votes **and** an expired window | A single rogue guardian; a racing execution |
+| 4. Fully public | Requests, votes, vetoes are all on-chain state | Deniability after the fact |
+
+**The load-bearing decision is layer 1.** If the destination were chosen at
+recovery time, N colluding guardians could drain the vault in one transaction.
+By fixing the destination at registration, the worst case collapses to: *the
+funds move to an address the owner chose, and which any observer can see was
+chosen in advance.* That is a bounded, auditable outcome rather than an open
+one.
+
+---
+
+## 3. Public API
+
+All state-changing functions are crossing functions (`cur realm`). The caller
+identity is **always** derived from `cur.Previous().Address()`. **No function
+accepts an address as a way of identifying the caller** — only as data.
+
+| Function | Caller | Effect | Constraints |
+|---|---|---|---|
+| `CreateVault(cur, guardians []address, threshold int, backup address, windowSecs int64) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)`; `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
+| `Deposit(cur, id int)` | anyone | Credit `ugnot` to the vault | Credits only the amount actually attached to the call |
+| `Withdraw(cur, id int, to address, amount int64)` | owner only | Send `ugnot` out of the vault | `ACTIVE` only; `amount > 0`; `amount <= Balance` |
+| `SetGuardians(cur, id int, g []address, m int)` | owner only | Replace guardian set and threshold | `ACTIVE` only; same validation as `CreateVault` |
+| `SetBackup(cur, id int, a address)` | owner only | Replace backup address | `ACTIVE` only; non-zero |
+| `RequestRecovery(cur, id int)` | anyone | Open the recovery window, clear votes | `ACTIVE` only |
+| `Vote(cur, id int)` | guardian only | Add one vote | `RECOVERING` only; caller in guardian set; one vote per guardian; rejected once `len(Votes) >= Threshold` |
+| `CancelRecovery(cur, id int)` | owner only | Veto, reset to `ACTIVE`, clear votes | `RECOVERING` only; always allowed |
+| `Execute(cur, id int)` | anyone | Pay `Balance` to `BackupAddr`, hand ownership to `BackupAddr` | `RECOVERING`; `len(Votes) >= Threshold`; `now >= RequestedAt + WindowSecs` |
+
+`Execute` being callable by anyone is deliberate and adds no authority: the
+destination is already fixed, the threshold and window are already satisfied,
+and the owner has already declined to veto. Without it, a guardian who has
+already voted would have to submit a second transaction just to finish the job.
+
+### Deliberate omissions
+
+Each of these was considered and left out of v1. They are scope decisions, not
+oversights.
+
+- **GRC20 tokens.** Doubles the state surface and the test matrix. `ugnot` only
+  in v1.
+- **Ownership transfer.** The owner can migrate by recovering to a new address.
+  A separate `TransferOwnership` is a second way to do the same thing.
+- **Delayed guardian rotation.** If the owner key is stolen, the thief can
+  rotate guardians and the backup address immediately. A 24-hour delay would
+  mitigate this but adds a second timelock and a second state axis. See §6 for
+  the explicit statement of this boundary.
+- **Extendable windows.** A fixed window keeps the state machine single-track.
+  See §7 for the open question.
+
+---
+
+## 4. State machine
+
+```
+                        RequestRecovery (anyone)
+     ┌───────────┐ ─────────────────────────────────► ┌─────────────┐
+     │  ACTIVE   │                                     │ RECOVERING  │
+     └───────────┘ ◄───────────────────────────────── └─────────────┘
+          ▲            CancelRecovery (owner only)            │
+          │                                                   │
+          │        Execute (anyone; M votes + window expired)  │
+          └───────────────────────────────────────────────────┘
+                funds → BackupAddr, ownership → BackupAddr,
+                guardians cleared, votes cleared, Balance 0
+```
+
+**ACTIVE** — normal operation. Owner may deposit, withdraw, rotate guardians,
+rotate the backup address. `RequestRecovery` is the only exit.
+
+**RECOVERING** — records `Requestor` and `RequestedAt`, clears `Votes`. The
+owner may still veto and may still deposit. Guardian set, threshold, and backup
+address are all **frozen** — a recovery cannot rewrite its own rules midway.
+
+Executable condition is the conjunction, never either side alone:
+
+```
+len(Votes) >= Threshold  AND  now >= RequestedAt + WindowSecs
+```
+
+Because the guardian set is frozen for the entire window, "enough votes but the
+roster changed underneath" is not a reachable state. That is what makes the
+machine provable by inspection rather than by argument.
+
+---
+
+## 5. Data model
+
+```gno
+// Vault is /r/-declared and never returned by pointer across a public boundary.
+type Vault struct {
+    ID           int
+    Owner        address    // sole holder of the veto, and of the withdrawal right
+    BackupAddr   address    // the only possible recovery destination
+    Guardians    []address  // owner-managed, frozen while recovering
+    Threshold    int        // M
+    WindowSecs   int64      // default 72h, owner-set at creation
+    Balance      int64      // ugnot credited by Deposit, debited by Withdraw/Execute
+
+    State        VaultState // ACTIVE | RECOVERING
+    Requestor    address    // display only; carries no authority
+    RequestedAt  int64      // window start
+    Votes        []address  // deduplicated
+
+    RecoveryCount int       // completed recoveries
+    LastRecoveredAt int64   // 0 if never
+}
+```
+
+`Balance` is an internal `int64` ledger rather than a token handle. Storing
+realm values inside a struct or a package-level variable is prohibited, and
+handing out pointers to mutable internal state is prohibited. The vault tracks
+its own books and never exports a pointer to them.
+
+---
+
+## 6. Scope — what this protocol does and does not address
+
+### 6.1 Problem domain: this handles "locked out", not "robbed"
+
+GuardianVault addresses one failure: **the key is lost or inaccessible** — never
+written down, disk failed, forgotten, device destroyed. What all of these have in
+common is that **there is no adversary**. Nobody else holds the key. You simply
+cannot get in.
+
+Making that explicit determines the direction of the whole design:
+
+| Failure | Adversary | In scope |
+|---|---|---|
+| Key lost / forgotten / device destroyed | None | **Yes — this is the only target scenario** |
+| Key stolen / owner coerced | Yes, and it already holds owner authority | No — explicitly out of scope |
+| Guardians colluding | Yes | Yes — blocked by layer 1, the fixed destination |
+
+Excluding "stolen" is not evasion. It is unsolvable on-chain: ownership is
+defined by key possession, so whoever holds the key *is* the owner. Any on-chain
+recovery scheme claiming to defend against owner key compromise either smuggled
+in a custodian or relies on an off-chain trust assumption.
+
+Admitting this is more honest than pretending to cover it, and it spares the
+design from paying complexity for an unsolvable problem — which is precisely why
+this protocol keeps a single state axis and declines delayed guardian rotation.
+
+### 6.2 Known boundaries
+
+| Scenario | Outcome | Note |
+|---|---|---|
+| **Key lost, no device at hand** | No veto is possible; recovery executes on the guardian vote | This is the intent: funds return to the backup address the owner registered in advance |
+| **Backup address also lost** | Recovery pays into an address nobody controls; unrecoverable by construction | Guardians are redundancy for the *owner* key, not for the backup key — store them separately |
+| **Guardians collude** | Can only pay the pre-committed `BackupAddr`, and anyone can see when that address was registered | Collusion buys a transfer to an address they do not control |
+| **Guardians go silent** | Recovery fails; funds stay put | Silence is safe: not voting blocks recovery but cannot steal |
+| **Guardian set too small** | 1-of-1 has no redundancy | Floor is 1 for liveness; README and UI both recommend 2-of-3 |
+| **Key stolen / owner coerced** | The adversary *is* the owner: can rotate guardians, rotate the backup address, withdraw | Out of scope — see §6.1 |
+
+---
+
+## 7. Anti-attack test matrix
+
+This is the technical-quality evidence. Each test asserts that a specific
+attack path panics, or that a legitimate path succeeds.
+
+| # | Test | Asserts | Attack neutralised |
+|---|---|---|---|
+| 1 | `TestThresholdNotReached` | With M=2 and 1 vote, `Execute` panics | One guardian acts alone |
+| 2 | `TestWindowNotElapsed` | With votes at M but window open, `Execute` panics | Racing the timelock |
+| 3 | `TestOwnerCancel` | After M votes, owner cancels; `Execute` panics; votes are zero | Malicious recovery while the key is in hand |
+| 4 | `TestNonGuardianVote` | Outsider `Vote` panics | Vote stuffing |
+| 5 | `TestDuplicateVote` | Second vote by the same guardian panics | Padding the count |
+| 6 | `TestMutateWhileRecovering` | `SetGuardians` / `SetBackup` panic while `RECOVERING` | Rewriting rules mid-recovery |
+| 7 | `TestSpoofedCaller` | No entry point takes a caller address; identity comes from `cur.Previous()` | Impersonating a guardian |
+| 8 | `TestFailedExecuteRollsBack` | A panicking `Execute` leaves state and balance intact | Half-applied transfers |
+
+Additional tests beyond the original eight:
+
+| # | Test | Asserts |
+|---|---|---|
+| 9 | `TestInvalidParams` | `threshold=0`, `threshold>len(guardians)`, duplicate guardian, zero `backup`, `windowSecs` below floor all panic |
+| 10 | `TestWithdrawOwnerOnly` | Non-owner `Withdraw` panics; over-balance `Withdraw` panics |
+| 11 | `TestExecuteHandsOverOwnership` | After a successful `Execute`, `Owner == BackupAddr`, `Balance == 0`, state is `ACTIVE`, guardians cleared |
+
+Tests 9 and 11 cover the two defects found while writing this document: an
+unvalidated `windowSecs` can silently disable the timelock, and a duplicate
+guardian entry can make a threshold unreachable, permanently deadlocking the
+vault.
+
+---
+
+## 8. Render
+
+gnoweb renders Markdown directly, so the vault has a UI with no frontend.
+
+`Render("")` — index of all vaults with a one-line status each.
+
+`Render("<id>")` — one vault:
+
+```
+# Vault #0
+
+Owner:       g1owner…
+Backup:      g1backup…   (the only address a recovery can pay)
+Guardians:   g1a…, g1b…, g1c…
+Threshold:   2 of 3
+Window:      72h
+Balance:     12.5 GNOT
+
+RECOVERY IN PROGRESS
+  Requested by:  g1stranger…
+  Elapsed:       18h 12m / 72h
+  Votes:         1 / 2
+  -> Executable in 53h 48m. The owner can veto at any time.
+```
+
+A completed recovery renders as a terminal state, not as an empty vault:
+
+```
+# Vault #0
+
+Recovered 1 time. Last: 2026-12-02 11:04 UTC
+Ownership transferred to: g1backup…
+Balance: 0 GNOT
+Guardians: (cleared — the new owner must re-enroll)
+
+This vault was recovered. If you are the new owner, register fresh guardians
+before depositing again.
+```
+
+The public countdown is the product, not a detail. Anyone with a browser can see
+that a recovery is in progress. An owner who has lost a key but still has any
+connected device can notice and veto.
+
+---
+
+## 9. Status
+
+**Design stage.** This README is the specification; no realm code exists yet.
+The interface above has been revised against the original design to close the
+two defects noted in §7. Toolchain version and a small number of Gno API
+details are pending verification against the current release — see
+`OPEN-QUESTIONS.md`.
+
+## 10. Development
+
+Requires the Gno toolchain inside WSL on Windows.
+
+```
+gno mod init gno.land/r/<your-g1-address>/guardianvault
+gno fmt ./...
+gno lint ./...
+gno test ./...
+gnodev .          # http://localhost:8888
+```
+
+Deployment targets `onyx-1` via `gnokey maketx addpkg`.

@@ -1,0 +1,7 @@
+# 统一使用 LF。Gno 代码在 WSL 上编译，CRLF 会让 gno fmt 报格式差异。
+* text=auto eol=lf
+
+*.gno   text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+*.sh    text eol=lf

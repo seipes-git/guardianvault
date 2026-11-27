@@ -1,0 +1,22 @@
+# gnodev 运行时数据
+.gnodev/
+gnodev-data/
+
+# 本地账户与密钥（绝不入库）
+*.key
+*_key.json
+secrets/
+.keybase/
+
+# 开发期临时脚本（自查用，不入库）
+_tmp_*
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
