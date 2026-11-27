@@ -77,6 +77,7 @@ accepts an address as a way of identifying the caller** — only as data.
 | `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)` (`threshold = 1` means single point of trust; not blocked); `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)` | anyone | Credit `ugnot` to the vault | Credits only the amount actually attached to the call |
 | `Withdraw(cur, id int, to address, amount int64)` | owner only | Send `ugnot` out of the vault | `ACTIVE` only; `amount > 0`; `amount <= Balance` |
+| `AddGuardian(cur, id int, guardian address)` | owner only | Append one guardian; threshold unchanged | `ACTIVE` only; non-zero address not already listed; count stays <= 10 |
 | `SetGuardians(cur, id int, threshold int, guardians ...address)` | owner only | Replace guardian set and threshold | `ACTIVE` only; same validation as `CreateVault` |
 | `SetBackup(cur, id int, a address)` | owner only | Replace backup address | `ACTIVE` only; non-zero |
 | `RequestRecovery(cur, id int)` | anyone | Open the recovery window, clear votes | `ACTIVE` only |
@@ -122,6 +123,19 @@ alone, and only `CancelRecovery` during the window can stop it. That is single
 point of trust. We do not recommend it as a default, but we do not forbid it
 either: a deliberate `1-of-3` backdoor is a legitimate configuration. See
 `OPEN-QUESTIONS.md` D8.
+
+**Why adding a guardian has its own entry point, and removing one does not.**
+Adding is the common operation: family and friends' addresses arrive one at a
+time, while `SetGuardians` demands the entire roster at once — adding a fourth
+guardian would mean re-typing all four addresses, and one typo is a permanent
+configuration error. Adding is also safe to do alone: it only grows N while M
+stays put, so `threshold <= N` still holds, and it can only make a quorum easier
+to reach, never harder. Removal is the opposite: dropping N below M is a
+permanent deadlock, so it must be submitted together with a new threshold and
+therefore only goes through `SetGuardians`. One known side effect: a unanimous
+`M == N` setup silently becomes "tolerates one absence" after an addition. That
+is the direct result of the transaction the owner signed; the docs can only make
+the semantics explicit.
 Variadic parameters must be last, which is why the guardian list sits at the
 end. Verified against a live local chain; see `OPEN-QUESTIONS.md` F12 / F13.
 
@@ -269,6 +283,7 @@ Additional tests beyond the original eight:
 | 9 | `TestInvalidParams` | `threshold=0`, `threshold>len(guardians)`, duplicate guardian, zero `backup`, `windowSecs` below floor all panic |
 | 10 | `TestWithdrawOwnerOnly` | Non-owner `Withdraw` panics; over-balance `Withdraw` panics |
 | 11 | `TestExecuteHandsOverOwnership` | After a successful `Execute`, `Owner == BackupAddr`, `Balance == 0`, state is `ACTIVE`, guardians cleared |
+| 12 | `TestAddGuardianOwnerOnly` | Non-owner append panics; duplicate address panics; append while `RECOVERING` panics; `Threshold` unchanged and guardian count +1 |
 
 Tests 9 and 11 cover the two defects found while writing this document: an
 unvalidated `windowSecs` can silently disable the timelock, and a duplicate

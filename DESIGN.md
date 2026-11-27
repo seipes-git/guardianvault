@@ -97,10 +97,10 @@ amt := unsafe.OriginSend().AmountOf("ugnot")
 guardianvault/
 ├── gnomod.toml              # gno = "0.9"；module gno.land/r/<addr>/guardianvault
 ├── guardianvault.gno        # 类型、状态、不变量、内部辅助函数
-├── vault.gno                # 9 个对外 crossing 函数
+├── vault.gno                # 10 个对外 crossing 函数
 ├── render.gno               # Render("") 索引 + Render("<id>") 详情
 ├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
-├── guardianvault_test.gno   # 11 条测试
+├── guardianvault_test.gno   # 12 条测试
 ├── README.md                # 中文工作版
 ├── README.en.md             # 英文投稿底稿
 └── OPEN-QUESTIONS.md        # 技术事实与决策记录
@@ -178,7 +178,7 @@ var (
 `Threshold` 由 owner 在创建 / 改名单时显式传入，合约只校验 `1 <= Threshold <= len(Guardians)`（名单已去重）。既不写死常量，也不按人数自动推导：
 
 - **公式在关键配置上没有差异。** 多数派 `floor(n/2)+1`、`ceil(2n/3)`、`n-1` 在 n=3 上全部等于 2，而 2-of-3 是 Argent / Safe 的事实标准配置——公式在最有用的地方不产生任何收益。差异只在边缘：n=2 时多数派要求全票，任一守护人失联即永久死锁；n=5 时 `2/3 = 4`，门槛高到形同不可用。单一公式无法兼顾「抗串通」与「不能卡死」，而这个取舍取决于守护人是谁，只有 owner 知道。
-- **阈值不单独可改。** 接口里没有 `SetThreshold`，阈值只能与名单在同一次调用（`CreateVault` / `SetGuardians`）中共同提交，因此不存在「名单改了、阈值停在旧值」的失配；去重后人数就是上界，入口强制 `Threshold <= n`，死锁在结构上不可能发生。
+- **阈值不单独可改。** 接口里没有 `SetThreshold`，阈值只能与名单在同一次调用（`CreateVault` / `SetGuardians`）中共同提交，因此不存在「名单改了、阈值停在旧值」的失配；去重后人数就是上界，入口强制 `Threshold <= n`，死锁在结构上不可能发生。唯一例外是 `AddGuardian`：它只**追加**、只让 n 变大而阈值原地不动，`Threshold <= n` 依然成立，只会让凑票更容易，所以允许它单独提交；删除方向必须与阈值一起走 `SetGuardians`（D9）。
 
 取舍：`Threshold = 1` 且 n > 1 是合法的，语义上等于**单点信任**（单人即可发起 + 投票，只有窗口期内的否决权能拦）。不加强制下界，理由见 `OPEN-QUESTIONS.md` D8；README §3 如实标注这一点，不靠默认值假装安全。
 
@@ -205,7 +205,7 @@ func receivedUgnot(cur realm) int64 {
 ```gno
 func payUgnot(cur realm, to address, amount int64) {
     b := banker.NewBanker(banker.BankerTypeRealmSend, cur) // 即用即弃，不得外传
-    b.SendCoins(cur.Address(), to, chain.Coins{chain.NewCoin("ugnot", amount)})
+    b.SendCoins(cur.Address(), to, chain.NewCoins(chain.NewCoin("ugnot", amount)))
 }
 ```
 
@@ -228,15 +228,33 @@ func Withdraw(cur realm, id int, to address, amount int64) {
     if !cur.IsCurrent() { panic("spoofed realm") }
     v := mustGet(id)
     requireOwner(cur, v)
-    if v.State != ACTIVE { panic("vault not active") }
-    if !to.IsValid() { panic("invalid destination") }
-    if amount <= 0 || amount > v.Balance { panic("bad amount") }
-    v.Balance -= amount
+    if v.State != ACTIVE { panic("vault is not active") }
+    if to == address("") { panic("recipient must not be zero address") }
+    if amount <= 0 { panic("amount must be positive") }
+    if amount > v.Balance { panic("insufficient balance") }
+    v.Balance -= amount               // 先记账，再转账
     payUgnot(cur, to, amount)
 }
 ```
 
-### 6.5 Vote（身份派生的样板）
+### 6.5 AddGuardian（唯一允许单独改名单的入口）
+
+```gno
+func AddGuardian(cur realm, id int, guardian address) {
+    if !cur.IsCurrent() { panic("spoofed realm") }
+    v := mustGet(id)
+    requireOwner(cur, v)
+    if v.State != ACTIVE { panic("vault is not active") }
+    if guardian == address("") { panic("guardian must not be zero address") }
+    if v.isGuardian(guardian) { panic("already a guardian") }
+    if len(v.Guardians) >= MaxGuardians { panic("guardian count would exceed 10") }
+    v.Guardians = append(v.Guardians, guardian)   // 阈值不动
+}
+```
+
+这是唯一不携带 `threshold` 的名单写入口，理由见 §5.3 与 `OPEN-QUESTIONS.md` D9：追加只让 N 变大，`threshold <= N` 不会被破坏；删除必须与阈值一起提交，所以没有对应的 `RemoveGuardian`。
+
+### 6.6 Vote（身份派生的样板）
 
 ```gno
 func Vote(cur realm, id int) {
@@ -251,7 +269,7 @@ func Vote(cur realm, id int) {
 }
 ```
 
-### 6.6 Execute（终态迁移）
+### 6.7 Execute（终态迁移）
 
 ```gno
 func Execute(cur realm, id int) {
@@ -259,29 +277,29 @@ func Execute(cur realm, id int) {
     v := mustGet(id)
     if v.State != RECOVERING { panic("vault not recovering") }
     if len(v.Votes) < v.Threshold { panic("threshold not reached") }
-    if time.Now().Unix() < v.RequestedAt+v.WindowSecs { panic("window not elapsed") }
+
+    now := time.Now().Unix()
+    if now < v.RequestedAt+v.WindowSecs { panic("recovery window has not elapsed") }
 
     amt := v.Balance
     v.Balance = 0
+    if amt > 0 { payUgnot(cur, v.BackupAddr, amt) }
+
     v.Owner = v.BackupAddr
     v.Guardians = nil
     v.Threshold = 0
     v.Votes = nil
-    v.Requestor = ""
+    v.Requestor = address("")
     v.RequestedAt = 0
     v.State = ACTIVE
     v.RecoveryCount++
-    v.LastRecoveredAt = time.Now().Unix()
-
-    if amt > 0 {
-        payUgnot(cur, v.BackupAddr, amt)
-    }
+    v.LastRecoveredAt = now
 }
 ```
 
-顺序说明：先改状态再付款。任何一步 panic 都会让整笔交易回滚，所以「先扣账后转账」不会产生半成品状态；而反过来（先转账后记状态）一旦在中间 panic，同样回滚。两种顺序等价，选前者是为了让记账逻辑集中在一处。
+顺序说明：取 `amt` → 归零 → 付款 → 改归属。任一步 panic 都会让整笔交易回滚，所以「先扣账后转账」不会留下半成品状态；选这个顺序是为了让金额只读一次、且付款时用的仍是旧 `BackupAddr`（后面才动 `Owner`，读起来不必回溯）。余额为零时跳过 `payUgnot`：零额转账没有意义，某些实现还会直接拒绝。
 
-### 6.7 Render
+### 6.8 Render
 
 ```gno
 func Render(path string) string {
@@ -299,10 +317,10 @@ func Render(path string) string {
 
 | 层 | 内容 | 工具 |
 |---|---|---|
-| 主 | 11 条 `_test.gno`，覆盖 README §7 全部攻击路径 | `gno test` |
+| 主 | 12 条 `_test.gno`，覆盖 README §7 全部攻击路径 | `gno test` |
 | 辅 | 1 条记账不变量测试（I1）+ 1 条状态不变量测试（I2/I3） | `gno test` |
 | 时间推进 | `testing.GetContext()` 取上下文 → 改 `Time` → `SetContext()` 写回。**不用 `SkipHeights`**，因为它会重建 Context 把调用者清零（F2） | `testing` |
-| 存款构造 | `testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 两条同时设，保证「链上余额」与「信封」一致 | `testing`（待验证，见 A6） |
+| 存款构造 | `testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 两条同时设，保证「链上余额」与「信封」一致 | `testing`（已实测，见 F17） |
 | 可选 | 1 条 filetest 用 `SEND:` 指令走真实转账路径，作为对单元测试的交叉验证 | `gno test`（filetest API 不稳定，只作加分项） |
 
 ### 测试辅助函数草案

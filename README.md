@@ -61,6 +61,7 @@
 | `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | 任何人     | 创建金库，调用者成为 owner                               | `1 <= threshold <= len(guardians)`（`threshold = 1` 即单点信任，合约不拦）；守护人 1–10 个；地址不得重复；`backup` 非零；`3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)`                                                                       | 任何人     | 往金库存入 `ugnot`                                  | 只记入本次调用实际附带的金额                                                                                   |
 | `Withdraw(cur, id int, to address, amount int64)`                                            | 仅 owner | 从金库转出 `ugnot`                                  | 仅 `ACTIVE`；`amount > 0`；`amount <= Balance`                                                      |
+| `AddGuardian(cur, id int, guardian address)`                                                 | 仅 owner | 往名单末尾追加一个守护人，阈值不变                              | 仅 `ACTIVE`；地址非零且不在名单内；追加后人数 ≤ 10                                                                  |
 | `SetGuardians(cur, id int, threshold int, guardians ...address)`                             | 仅 owner | 替换守护人名单与阈值                                     | 仅 `ACTIVE`；校验规则同 `CreateVault`                                                                   |
 | `SetBackup(cur, id int, a address)`                                                          | 仅 owner | 替换备用地址                                         | 仅 `ACTIVE`；非零地址                                                                                  |
 | `RequestRecovery(cur, id int)`                                                               | 任何人     | 开启恢复窗口，清空票数                                    | 仅 `ACTIVE`                                                                                       |
@@ -83,6 +84,8 @@ gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault
 **为什么 `threshold` 是参数，而不是按人数推导的公式。** 多数派、`2/3`、`n-1` 这三种常见公式在 n=3 上全部等于 2，而 2-of-3 正是实际会用的配置——公式在最有用的地方不产生任何收益。差异只出现在边缘：n=2 时多数派要求全票，任一守护人失联即永久死锁；n=5 时 `2/3 = 4`，门槛高到形同不可用。阈值该偏向「抗串通」还是「不能卡死」，取决于主人选的是谁当守护人，这个判断只能由他自己下。合约只保证两件事：区间合法，以及阈值不能脱离名单单独修改（没有 `SetThreshold`，只能随名单在同一次调用里提交）。
 
 代价同样说清楚：`threshold = 1` 且守护人多于一个时，其余守护人是冗余的——单人即可发起并投票，只有窗口期内的 `CancelRecovery` 能拦。这是单点信任，我们不推荐它作为默认配置，但也不替用户禁掉：`1-of-3` 只为留一条后门本身是正当用法。详见 `OPEN-QUESTIONS.md` D8。
+
+**为什么「加守护人」单独有入口，「删守护人」没有。** 加人是高频操作：家人、朋友的地址往往陆续才拿得到，而 `SetGuardians` 要求一次交齐整份名单——中途加一个人就得重抄全部地址，抄错一个就是一次永久性配置错误。而且加人可以安全地单独做：它只让 N 变大、M 不动，`threshold <= N` 依然成立，只会让「凑得满票」更容易，绝不会更难。删除则相反，把 N 减到低于 M 就是一次永久死锁，必须与新的阈值一起提交，所以只走 `SetGuardians`。一条已知副作用：原本 `M == N` 的全票配置，加人之后会变成「容错一人」，这是你自己点下这一笔的结果，文档只能把语义说清楚。
 
 ### 有意省略的功能
 
@@ -208,6 +211,7 @@ GuardianVault 针对的故障是**私钥丢失或不可访问**：助记词没�
 | 9  | `TestInvalidParams`             | `threshold=0`、`threshold > len(guardians)`、守护人重复、`backup` 为零地址、`windowSecs` 低于下限，全部 panic |
 | 10 | `TestWithdrawOwnerOnly`         | 非 owner 取款 panic；超额取款 panic                                                               |
 | 11 | `TestExecuteHandsOverOwnership` | `Execute` 成功后 `Owner == BackupAddr`、`Balance == 0`、状态为 `ACTIVE`、守护人已清空                    |
+| 12 | `TestAddGuardianOwnerOnly`      | 非 owner 追加 panic；重复地址 panic；`RECOVERING` 期间追加 panic；追加后 `Threshold` 不变、人数 +1               |
 
 第 9、11 条对应写本文档时发现的两个缺陷：未校验的 `windowSecs` 会静默使时间锁失效；重复的守护人地址会让阈值在数学上永远不可达，造成永久死锁。
 

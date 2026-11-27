@@ -56,7 +56,7 @@ func renderVault(id int) string {
 	out += "| State | " + stateName(v.State) + " |\n"
 	out += "| Guardians | " + strconv.Itoa(len(v.Guardians)) + " |\n"
 	out += "| Threshold | " + strconv.Itoa(v.Threshold) + " of " + strconv.Itoa(len(v.Guardians)) + " |\n"
-	out += "| Recovery window | " + strconv.FormatInt(v.WindowSecs/3600, 10) + " hours |\n"
+	out += "| Recovery window | " + windowText(v.WindowSecs) + " |\n"
 	out += "| Completed recoveries | " + strconv.Itoa(v.RecoveryCount) + " |\n"
 
 	out += "\n## Guardians\n\n"
@@ -80,6 +80,34 @@ func stateName(s VaultState) string {
 		return "ACTIVE"
 	}
 	return "RECOVERING"
+}
+
+// windowText 把秒数转成可读时长。
+//
+// 不能简单地写 secs/3600 + " hours"：windowSecs 允许任意秒数（只限区间），
+// 5400 秒会被截断显示成「1 hours」—— 界面上的数字与真实窗口不一致，
+// 而恢复窗口正是用户判断「我还有多久能否决」的唯一依据。单数也不该写成
+// 「1 hours」。
+func windowText(secs int64) string {
+	h := secs / 3600
+	m := (secs % 3600) / 60
+	s := secs % 60
+
+	if m == 0 && s == 0 {
+		if h == 1 {
+			return "1 hour"
+		}
+		return strconv.FormatInt(h, 10) + " hours"
+	}
+
+	out := strconv.FormatInt(h, 10) + "h"
+	if m > 0 {
+		out += " " + strconv.FormatInt(m, 10) + "m"
+	}
+	if s > 0 {
+		out += " " + strconv.FormatInt(s, 10) + "s"
+	}
+	return out
 }
 
 // shortAddr 把长地址压缩成 `g1abc…wxyz` 形式，用于表格列。

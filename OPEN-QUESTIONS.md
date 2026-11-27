@@ -2,7 +2,7 @@
 
 两份清单。**A 区**在写代码之前必须有答案。**B 区**在对应阶段之前解决即可，不阻塞骨架。
 
-> **2026-11-27 更新：A 区除 A6 外全部解决（F1–F11，均附源码原文）。A6 属实现细节，不阻塞设计定稿。**
+> **2026-11-27 更新：A 区已全部解决（F1–F17，均附源码原文或实测记录）。**
 > 技术设计草案见 `DESIGN.md`。
 
 ---
@@ -189,6 +189,31 @@ func BuyThing(cur realm, ...) {
 
 ---
 
+### F17 · `testing.IssueCoins` + `SetOriginSend` 可以让「链上余额」与「信封」一致（实测通过，关闭 A6）
+
+源码签名（`gnovm/tests/stdlibs/testing/context_testing.gno:112`）：
+
+```gno
+func IssueCoins(addr address, coins chain.Coins)
+```
+
+实测（W2 临时验收测试，跑完即删，正式套件在 W4）：
+
+```gno
+testing.IssueCoins(cur.Address(), chain.NewCoins(chain.NewCoin("ugnot", 1000)))
+testing.SetOriginSend(chain.NewCoins(chain.NewCoin("ugnot", 1000)))
+Deposit(cross(cur), id)     // 记账 1000，realm 也真有 1000
+```
+
+结论：**A6 判据成立**——两条同时设之后，存 1000 → `Withdraw` 400 → `Execute` 付 600 全程无 panic（`payUgnot` 真的能从 realm 地址付款）。若只设信封不设余额，`Execute` 会在 `SendCoins` 处失败，可据此区分。
+
+同时验证了两件事：
+
+1. **时间推进**：`ctx := testing.GetContext(); ctx.Time = ctx.Time.Add(...); testing.SetContext(ctx)` 之后，`Execute` 的窗口判断按推进后的时间走（`MinWindowSecs+1` 秒即通过）。未推进时 panic `recovery window has not elapsed`。
+2. **`Execute` 终态**：`Owner == BackupAddr`、`Balance == 0`、`Guardians == nil`、`Threshold == 0`、`RecoveryCount == 1`、`State == ACTIVE`。
+
+---
+
 ## A 区 · 阻塞项
 
 | # | 问题 | 状态 |
@@ -198,7 +223,7 @@ func BuyThing(cur realm, ...) {
 | A3 | `cur.Previous()` 与 `IsUserCall()` 确切语义 | **已解决**（F4/F9）。`cur.Previous().PkgPath() == ""` 即纯 EOA；跨 realm 调用时 PkgPath 非空。身份永远从 `cur.Previous()` 派生 |
 | A4 | 测试里模拟不同调用者 | **已解决**（F4）：`SetOriginCaller` + `SetRealm`，或 `MakeRealm` 显式构造 cur 链 |
 | A5 | `RequestedAt` 的时间源 | **已解决**（F3）：`time.Now()` 即区块时间，测试可控 |
-| A6 | 单元测试里如何让「链上余额」与「OriginSend 信封」一致 | **开放**。拟定：`testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 同时设。判据：存 100 后 `Withdraw` 100 能成功、`Withdraw` 101 报错——若只设信封不设余额，第二步不会报错，可据此分辨 |
+| A6 | 单元测试里如何让「链上余额」与「OriginSend 信封」一致 | **已解决**（F17）：`testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 同时设，实测存 1000 → 取 400 → 执行付 600 全程通过 |
 
 > **A2 的额外收获（写代码前必须记住）**：同一 realm 的所有 vault 共用**一个 realm 地址**。因此绝不能靠 `banker.GetCoins(realmAddr)` 区分各 vault 的余额——内部 `Balance int64` 记账不是可选优化，而是唯一正确做法。这反过来验证了 §5 的数据模型。
 
@@ -226,8 +251,9 @@ func BuyThing(cur realm, ...) {
 | D4 | `Execute` 把所有权移交 `BackupAddr`，清空守护人，记录 `RecoveryCount` | 否则金库最终归一个已知丢失的私钥所有，余额为零，且无法重新登记 | 已确认 |
 | D5 | `Render` 分两视图：`""` 为索引，`"<id>"` 为详情 | 原规格只描述了详情视图，没说 `path` 里装什么 | 已确认 |
 | D6 | v1 不做 GRC20、不做所有权转移、不做守护人变更延迟 | 控范围。三项都写进 README §3 作为「显式省略」，而不是含糊带过 | 已确认（2026-11-27） |
-| D7 | `CreateVault` / `SetGuardians` 的守护人列表改为**变参且置于末尾** | `MsgCall` 传不了 `[]address`（F12），原签名用户与评委都调不动。变参已实测可用（F13），函数数量仍为 9 个 | 已确认（2026-11-27） |
+| D7 | `CreateVault` / `SetGuardians` 的守护人列表改为**变参且置于末尾** | `MsgCall` 传不了 `[]address`（F12），原签名用户与评委都调不动。变参已实测可用（F13）。函数总数后因 D9 增为 10 个 | 已确认（2026-11-27） |
 | D8 | 阈值由调用方显式传入，只约束 `1 <= threshold <= len(guardians)`；**不写死常量、不按人数自动推导、也不设强制下界** | 见下方「D8 的取舍」 | 已确认（2026-11-27） |
+| D9 | 新增 `AddGuardian(cur, id, guardian)`：仅 owner、仅 `ACTIVE`，只追加、不改阈值；**不提供对称的 `RemoveGuardian`** | 加人是高频操作，而 `SetGuardians` 要求整份名单重抄（抄错一个就是永久性配置错误）；追加只让 N 变大、`threshold <= N` 恒成立，只会让凑票更容易；删除会把 N 减到低于 M，属永久死锁方向，必须与阈值一起提交 | 已确认（2026-11-27） |
 
 ### D6 的口径（用户原话，作为范围定义，不再讨论）
 
@@ -254,6 +280,8 @@ README 已据此把原「威胁模型」一节改写为 §6「适用边界」，
 3. **自由参数 + 区间校验（采用）。** 把选择权交回 owner，合约只保证「凑得满」。
 
 **结构性理由（比公式之争更重要）：接口里没有 `SetThreshold`。** 阈值只能与名单在同一次调用中共同提交（`CreateVault` / `SetGuardians`），因此不存在「名单改成 5 人、阈值还停在旧值」的失配；又因名单在校验时已去重，`threshold` 上界即去重后人数，「恢复在数学上永远凑不满票」这种永久死锁在结构上不可能发生。
+
+> **唯一例外是 D9 的 `AddGuardian`**：它只追加、不带阈值。这不削弱上面的论证 —— 追加只让 N 变大、M 不动，`threshold <= N` 依然成立，方向是「更容易凑满票」；而会导致死锁的是删除方向，那条路仍然强制走 `SetGuardians` 整体提交。增与减刻意不对称，不是遗漏。
 
 **已知取舍（用户 2026-11-27 明确接受）：`threshold = 1` 且 n > 1 是合法的。** 此时其余守护人是冗余的 —— 单个守护人即可「发起 + 投票」，只有窗口期内的 `CancelRecovery` 能拦。不加强制下界，理由：(a) D6 已把对手模型排除在外，靶心场景无对手，可用性优先于抗串通；(b) `1-of-3` 只为留一条后门本身是合理用法，强制 `threshold >= 2` 会把这种正当配置一并挡掉。**代价如实写进 README §3：`threshold = 1` 等于单点信任。**
 
