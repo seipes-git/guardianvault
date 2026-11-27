@@ -1,6 +1,6 @@
 package vault
 
-// VaultState 表示金库状态。
+// VaultState is the lifecycle state of a vault.
 //
 //	ACTIVE ──RequestRecovery──▶ RECOVERING ──Execute──▶ ACTIVE
 //	   ▲                             │
@@ -8,42 +8,81 @@ package vault
 type VaultState int
 
 const (
+	// ACTIVE means the vault is under the owner's control.
 	ACTIVE VaultState = iota
+
+	// RECOVERING means a recovery request is open; configuration and
+	// withdrawals are frozen until it is executed or cancelled.
 	RECOVERING
 )
 
-// 参数边界。
+// Parameter bounds.
 const (
-	MinWindowSecs = int64(3600)    // 1 小时
-	MaxWindowSecs = int64(2592000) // 30 天
-	MaxGuardians  = 10
+	// MinWindowSecs is the shortest accepted recovery window: one hour.
+	MinWindowSecs = int64(3600)
+
+	// MaxWindowSecs is the longest accepted recovery window: thirty days.
+	MaxWindowSecs = int64(2592000)
+
+	// MaxGuardians is the largest accepted guardian set.
+	MaxGuardians = 10
 )
 
-// Vault 是一个金库的全部状态。
+// Vault holds the full state of one vault.
 //
-// Balance 为内部记账：所有金库共用同一个 realm 地址，banker 只能取到合计余额。
+// Balance is tracked internally because every vault shares the same realm
+// address, so a banker lookup can only return the aggregate.
 type Vault struct {
-	ID         int
-	Owner      address
+	// ID is the vault identifier, equal to its index in vaults.
+	ID int
+
+	// Owner is the address allowed to configure the vault and withdraw funds.
+	Owner address
+
+	// BackupAddr receives the balance and the ownership on a completed recovery.
 	BackupAddr address
-	Guardians  []address
-	Threshold  int
+
+	// Guardians are the addresses eligible to vote on a recovery.
+	Guardians []address
+
+	// Threshold is the number of votes required to execute a recovery.
+	Threshold int
+
+	// WindowSecs is the recovery window length in seconds.
 	WindowSecs int64
-	Balance    int64 // ugnot
 
-	State       VaultState
-	Requestor   address
-	RequestedAt int64 // unix 秒
-	Votes       []address
+	// Balance is this vault's share of the realm balance, in ugnot.
+	Balance int64
 
-	RecoveryCount   int
+	// State is the current lifecycle state.
+	State VaultState
+
+	// Requestor is the address that opened the current recovery.
+	Requestor address
+
+	// RequestedAt is the unix timestamp at which the current recovery started.
+	RequestedAt int64
+
+	// Votes holds the addresses that have voted in the current recovery.
+	Votes []address
+
+	// RecoveryCount is the number of completed recoveries.
+	RecoveryCount int
+
+	// LastRecoveredAt is the unix timestamp of the last completed recovery.
 	LastRecoveredAt int64
 }
 
-// vaults 保存全部金库。ID 等于下标且只增不删，因此 vaults[id] 恒成立。
+// vaults holds every vault. The index equals the ID and entries are never removed.
 var vaults []*Vault
 
-// mustGet 返回指定 ID 的金库，越界时 panic。
+// mustGet returns the vault with the given ID.
+//
+// Parameters:
+//   - id: Vault identifier.
+//
+// Returns:
+//   - *Vault: The matching vault. Panics if id is out of range.
 func mustGet(id int) *Vault {
 	if id < 0 || id >= len(vaults) {
 		panic("no such vault")
@@ -51,14 +90,24 @@ func mustGet(id int) *Vault {
 	return vaults[id]
 }
 
-// requireOwner 断言调用者为 owner。身份取自 cur.Previous()。
+// requireOwner asserts that the caller is the owner of v.
+//
+// Parameters:
+//   - cur: Realm context; the caller is read from cur.Previous().
+//   - v: Vault to check. Panics if the caller is not the owner.
 func requireOwner(cur realm, v *Vault) {
 	if cur.Previous().Address() != v.Owner {
 		panic("caller is not the owner")
 	}
 }
 
-// isGuardian 报告 addr 是否在守护人名单内。
+// isGuardian reports whether addr is in the guardian set.
+//
+// Parameters:
+//   - addr: Address to look up.
+//
+// Returns:
+//   - bool: True if addr is a guardian.
 func (v *Vault) isGuardian(addr address) bool {
 	for _, g := range v.Guardians {
 		if g == addr {
@@ -68,7 +117,13 @@ func (v *Vault) isGuardian(addr address) bool {
 	return false
 }
 
-// hasVoted 报告 addr 是否已投票。
+// hasVoted reports whether addr has already voted in the current recovery.
+//
+// Parameters:
+//   - addr: Address to look up.
+//
+// Returns:
+//   - bool: True if addr has voted.
 func (v *Vault) hasVoted(addr address) bool {
 	for _, a := range v.Votes {
 		if a == addr {
@@ -78,9 +133,11 @@ func (v *Vault) hasVoted(addr address) bool {
 	return false
 }
 
-// validateGuardians 校验守护人名单与阈值。
+// validateGuardians validates the guardian set and the vote threshold.
 //
-// 要求 1..MaxGuardians 个非零且互不重复的地址，且 1 <= threshold <= 人数。
+// Parameters:
+//   - guardians: Guardian addresses; 1..MaxGuardians unique non-zero addresses.
+//   - threshold: Votes required for a recovery; within 1..len(guardians).
 func validateGuardians(guardians []address, threshold int) {
 	n := len(guardians)
 	if n < 1 || n > MaxGuardians {
@@ -101,7 +158,10 @@ func validateGuardians(guardians []address, threshold int) {
 	}
 }
 
-// validateWindow 校验窗口长度，合法范围 [MinWindowSecs, MaxWindowSecs]。
+// validateWindow validates the recovery window length.
+//
+// Parameters:
+//   - windowSecs: Window in seconds; within MinWindowSecs..MaxWindowSecs.
 func validateWindow(windowSecs int64) {
 	if windowSecs < MinWindowSecs || windowSecs > MaxWindowSecs {
 		panic("windowSecs must be within 3600..2592000")

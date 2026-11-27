@@ -7,16 +7,25 @@ import (
 	"time"
 )
 
-// 测试用固定地址，取自官方示例与本机开发密钥。
+// Fixed addresses used by the tests.
 const (
-	alice    = address("g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5") // 金库主人
-	bob      = address("g1skl80cuz8zq3lul9pgz5pc35l2pfzgxgfpsqkx") // 守护人 1
-	carol    = address("g125em6arxsnj49vx35f0n0z34putv5ty3376fg5") // 守护人 2
-	backup   = address("g1jep3s8wdqxdh8dqr38c6z33qhrlwzrfu6n25w7") // 备用地址
-	stranger = address("g1ukd3cplh8jfq7prktj7j0y36cf5j3atqf9yah9") // 名单外地址
+	// alice owns every vault created by makeVault.
+	alice = address("g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+
+	// bob is guardian 1.
+	bob = address("g1skl80cuz8zq3lul9pgz5pc35l2pfzgxgfpsqkx")
+
+	// carol is guardian 2.
+	carol = address("g125em6arxsnj49vx35f0n0z34putv5ty3376fg5")
+
+	// backup is the registered backup address.
+	backup = address("g1jep3s8wdqxdh8dqr38c6z33qhrlwzrfu6n25w7")
+
+	// stranger is never a guardian.
+	stranger = address("g1ukd3cplh8jfq7prktj7j0y36cf5j3atqf9yah9")
 )
 
-// pool 是若干互不相同的地址，用于凑满守护人上限。
+// pool holds distinct addresses used to fill the guardian set to its limit.
 var pool = []address{
 	address("g1036vewy55meppdzpngzsufahr389mldycavect"),
 	address("g10ddhfxv47lhyhpj426u57ckxwl0qtrk6c9rs5v"),
@@ -32,49 +41,72 @@ var pool = []address{
 	address("g15ge0ae9077eh40erwrn2eq0xw6wupwqthpv34l"),
 }
 
-// ---- 测试脚手架 ----
+// ---- Test helpers ----
 
-// realmPath 是本包的链上路径，须与 gnomod.toml 的 module 一致。
-// 用它派生 realm 地址，而非 cur.Address()：后者在 SetRealm 之后指向 EOA。
+// realmPath is the on-chain path of this package; it must match the module in
+// gnomod.toml. It is used to derive the realm address instead of cur.Address(),
+// which points at the EOA once SetRealm has run.
 const realmPath = "gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault"
 
-// 身份切换必须内联调用 testing.SetRealm：它的作用域是调用帧，包成 helper 会
-// 落到调用方帧而失效。调用过 SetOriginSend / SetContext 之后也须重新 SetRealm，
-// 因为它们会把 CurrentRealm 写成零值。
+// Identity switches must call testing.SetRealm inline: its scope is the calling
+// frame, so wrapping it in a helper makes it apply to the wrong frame. It must
+// also be repeated after SetOriginSend or SetContext, since both write a zero
+// CurrentRealm.
 
-// fresh 清空全局状态，让每条测试从同一基线开始。
+// fresh clears the global state so every test starts from the same baseline.
 func fresh() {
 	vaults = nil
 }
 
-// makeVault 以 alice 身份建一个 2-of-2（bob、carol）金库，窗口 72 小时，
-// 备用地址为 backup，返回其 ID。
+// makeVault creates a 2-of-2 vault (bob, carol) owned by alice, with a 72-hour
+// window and backup as the backup address.
+//
+// Parameters:
+//   - cur: Realm context.
+//
+// Returns:
+//   - int: ID of the new vault.
 func makeVault(cur realm) int {
 	fresh()
 	testing.SetRealm(testing.NewUserRealm(alice))
 	return CreateVault(cross(cur), 2, backup, 72*3600, bob, carol)
 }
 
-// fund 以 alice 直接调用形式向金库存入 amt ugnot。
+// fund credits amt ugnot to a vault on behalf of alice.
 //
-// 链上余额与交易信封须同时设置：Deposit 读信封，转账时 banker 校验真实余额。
+// The on-chain balance and the transaction envelope must be set together:
+// Deposit reads the envelope, while a transfer is checked against the balance.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
+//   - amt: Amount in ugnot.
 func fund(cur realm, id int, amt int64) {
 	coins := chain.NewCoins(chain.NewCoin("ugnot", amt))
 	testing.IssueCoins(chain.PackageAddress(realmPath), coins)
 	testing.SetOriginSend(coins)
-	testing.SetRealm(testing.NewUserRealm(alice)) // 必须排在 SetOriginSend 之后
+	testing.SetRealm(testing.NewUserRealm(alice)) // must follow SetOriginSend
 	Deposit(cross(cur), id)
 }
 
-// advance 把区块时间向前推进 secs 秒。调用后需重新 SetRealm。
+// advance moves the block time forward by secs seconds. The caller must set the
+// identity again afterwards.
+//
+// Parameters:
+//   - secs: Seconds to advance.
 func advance(secs int64) {
 	ctx := testing.GetContext()
 	ctx.Time = ctx.Time.Add(time.Duration(secs) * time.Second)
 	testing.SetContext(ctx)
 }
 
-// expectPanic 断言 revive 捕获的 panic 文案等于 want。
-// 跨 realm 的 panic 无法用 recover 捕获，必须用 revive。
+// expectPanic asserts that r is a panic whose message equals want. A plain
+// recover cannot catch a panic across a realm boundary; revive can.
+//
+// Parameters:
+//   - t: Test handle.
+//   - r: Value returned by revive.
+//   - want: Expected panic message.
 func expectPanic(t *testing.T, r interface{}, want string) {
 	if r == nil {
 		t.Fatalf("expected panic %q, got none", want)
@@ -84,9 +116,9 @@ func expectPanic(t *testing.T, r interface{}, want string) {
 	}
 }
 
-// ---- 0. 冒烟：建库 + 存款 ----
+// ---- 0. Smoke: create and deposit ----
 
-// TestCreateAndDeposit 验证建库归属、初始状态与存款记账。
+// TestCreateAndDeposit verifies ownership, initial state and balance accounting.
 func TestCreateAndDeposit(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	if id != 0 {
@@ -110,9 +142,10 @@ func TestCreateAndDeposit(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 1. 票数不足不能执行 ----
+// ---- 1. Below threshold ----
 
-// TestThresholdNotReached 验证只有 1 票时，即使窗口早已过去也不能执行。
+// TestThresholdNotReached verifies that a single vote cannot execute a recovery
+// even after the window has elapsed.
 func TestThresholdNotReached(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -132,9 +165,10 @@ func TestThresholdNotReached(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 2. 时间锁：窗口未满不能执行 ----
+// ---- 2. Time lock ----
 
-// TestWindowNotElapsed 验证满票也不能在窗口内执行，边界精确到 1 秒。
+// TestWindowNotElapsed verifies that a full vote cannot execute before the
+// window elapses, with a one-second boundary check.
 func TestWindowNotElapsed(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -143,17 +177,17 @@ func TestWindowNotElapsed(cur realm, t *testing.T) {
 	RequestRecovery(cross(cur), id)
 	Vote(cross(cur), id)
 	testing.SetRealm(testing.NewUserRealm(carol))
-	Vote(cross(cur), id) // 2/2 满票
+	Vote(cross(cur), id) // 2 of 2
 
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, revive(func() { Execute(cross(cur), id) }), "recovery window has not elapsed")
 
-	// 差 1 秒到期：仍须拒绝
+	// One second short of the window: still rejected.
 	advance(72*3600 - 1)
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, revive(func() { Execute(cross(cur), id) }), "recovery window has not elapsed")
 
-	// 再推 1 秒：放行
+	// One second later: accepted.
 	advance(1)
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	Execute(cross(cur), id)
@@ -162,9 +196,10 @@ func TestWindowNotElapsed(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 3. owner 否决 ----
+// ---- 3. Owner cancellation ----
 
-// TestOwnerCancel 验证满票之后 owner 仍能否决，且否决后无法执行。
+// TestOwnerCancel verifies that the owner can cancel after a full vote and that
+// a cancelled recovery cannot be executed.
 func TestOwnerCancel(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -186,7 +221,7 @@ func TestOwnerCancel(cur realm, t *testing.T) {
 		t.Fatalf("votes = %d, want 0 after cancel", len(v.Votes))
 	}
 
-	// 票已清空，窗口过了也执行不了
+	// Votes are gone, so the elapsed window changes nothing.
 	advance(72*3600 + 1)
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, revive(func() { Execute(cross(cur), id) }), "vault not recovering")
@@ -196,9 +231,9 @@ func TestOwnerCancel(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 4. 名单外的人不能投票 ----
+// ---- 4. Non-guardian vote ----
 
-// TestNonGuardianVote 验证名单外地址与 owner 本人均不能投票。
+// TestNonGuardianVote verifies that neither a stranger nor the owner can vote.
 func TestNonGuardianVote(cur realm, t *testing.T) {
 	id := makeVault(cur)
 
@@ -216,9 +251,10 @@ func TestNonGuardianVote(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 5. 同一守护人不能重复投票 ----
+// ---- 5. Duplicate vote ----
 
-// TestDuplicateVote 验证同一守护人第二次投票被拒绝，票数不变。
+// TestDuplicateVote verifies that a second vote from the same guardian is
+// rejected and leaves the vote count unchanged.
 func TestDuplicateVote(cur realm, t *testing.T) {
 	id := makeVault(cur)
 
@@ -233,9 +269,10 @@ func TestDuplicateVote(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 6. 恢复期间不能改规则 ----
+// ---- 6. Frozen configuration ----
 
-// TestMutateWhileRecovering 验证 RECOVERING 期间配置与资金出口全部冻结。
+// TestMutateWhileRecovering verifies that configuration and withdrawals are
+// frozen while a recovery is open.
 func TestMutateWhileRecovering(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -269,32 +306,33 @@ func TestMutateWhileRecovering(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 7. 身份不可伪造 ----
+// ---- 7. Identity cannot be spoofed ----
 
-// TestSpoofedCaller 验证鉴权只依赖调用者身份，地址参数不影响判定。
+// TestSpoofedCaller verifies that authorization depends only on the caller, not
+// on address parameters.
 func TestSpoofedCaller(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
 
-	// ① bob 冒充 owner：Withdraw 的 to 参数填自己毫无用处
+	// bob passes his own address as the recipient, which changes nothing.
 	testing.SetRealm(testing.NewUserRealm(bob))
 	expectPanic(t, revive(func() { Withdraw(cross(cur), id, bob, 100) }), "caller is not the owner")
 
-	// ② 发起者身份来自调用者
+	// The requestor comes from the caller.
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	RequestRecovery(cross(cur), id)
 	if v := mustGet(id); v.Requestor != stranger {
 		t.Fatalf("requestor = %s, want %s", v.Requestor, stranger)
 	}
 
-	// ③ 名单外地址投票，不因它「认识」某个守护人而放行
+	// Knowing a guardian is not the same as being one.
 	testing.SetRealm(testing.NewUserRealm(backup))
 	expectPanic(t, revive(func() { Vote(cross(cur), id) }), "not a guardian")
 }
 
-// ---- 8. 失败的 Execute 不改变状态 ----
+// ---- 8. Rejected Execute leaves state untouched ----
 
-// TestFailedExecuteRollsBack 验证 Execute 被拒时不修改任何状态。
+// TestFailedExecuteRollsBack verifies that a rejected Execute modifies nothing.
 func TestFailedExecuteRollsBack(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -305,7 +343,7 @@ func TestFailedExecuteRollsBack(cur realm, t *testing.T) {
 	testing.SetRealm(testing.NewUserRealm(carol))
 	Vote(cross(cur), id)
 
-	// 满票但窗口未到 → 拒绝
+	// Full vote but the window has not elapsed.
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	expectPanic(t, revive(func() { Execute(cross(cur), id) }), "recovery window has not elapsed")
 
@@ -327,9 +365,10 @@ func TestFailedExecuteRollsBack(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 9. 参数校验 ----
+// ---- 9. Parameter validation ----
 
-// TestInvalidParams 验证接口表中每条约束都被拒绝，且失败后不留状态。
+// TestInvalidParams verifies that every constraint is enforced and that a
+// rejected CreateVault leaves no vault behind.
 func TestInvalidParams(cur realm, t *testing.T) {
 	fresh()
 	testing.SetRealm(testing.NewUserRealm(alice))
@@ -359,7 +398,7 @@ func TestInvalidParams(cur realm, t *testing.T) {
 		t.Fatalf("rejected CreateVault left %d vaults behind", n)
 	}
 
-	// 边界值必须放行：3600 与 2592000 恰好是区间端点
+	// Boundaries must be accepted: 3600 and 2592000 are the range endpoints.
 	testing.SetRealm(testing.NewUserRealm(alice))
 	CreateVault(cross(cur), 1, backup, 3600, bob)
 	CreateVault(cross(cur), 1, backup, 2592000, bob)
@@ -368,9 +407,10 @@ func TestInvalidParams(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 10. 取款仅 owner ----
+// ---- 10. Withdraw owner only ----
 
-// TestWithdrawOwnerOnly 验证 Withdraw 的每条前置条件与正常取款。
+// TestWithdrawOwnerOnly verifies every precondition of Withdraw plus a
+// successful withdrawal.
 func TestWithdrawOwnerOnly(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -383,16 +423,17 @@ func TestWithdrawOwnerOnly(cur realm, t *testing.T) {
 	expectPanic(t, revive(func() { Withdraw(cross(cur), id, alice, 101) }), "insufficient balance")
 	expectPanic(t, revive(func() { Withdraw(cross(cur), id, address(""), 10) }), "recipient must not be zero address")
 
-	// 合法的取款必须真的成功，且余额同步扣减
+	// A valid withdrawal succeeds and the balance follows.
 	Withdraw(cross(cur), id, stranger, 100)
 	if v := mustGet(id); v.Balance != 0 {
 		t.Fatalf("balance = %d, want 0 after withdrawing everything", v.Balance)
 	}
 }
 
-// ---- 11. 执行成功后所有权移交 ----
+// ---- 11. Ownership handover ----
 
-// TestExecuteHandsOverOwnership 验证恢复成功后归属、余额、状态与配置重置。
+// TestExecuteHandsOverOwnership verifies ownership, balance, state and the
+// configuration reset after a successful recovery.
 func TestExecuteHandsOverOwnership(cur realm, t *testing.T) {
 	id := makeVault(cur)
 	fund(cur, id, 100)
@@ -405,7 +446,7 @@ func TestExecuteHandsOverOwnership(cur realm, t *testing.T) {
 
 	advance(72*3600 + 1)
 
-	// 任何人可收尾：这里用一个与被恢复者毫无关系的地址
+	// Anyone may finalize: use an address unrelated to the vault.
 	testing.SetRealm(testing.NewUserRealm(stranger))
 	Execute(cross(cur), id)
 
@@ -433,9 +474,10 @@ func TestExecuteHandsOverOwnership(cur realm, t *testing.T) {
 	}
 }
 
-// ---- 12. 追加守护人仅 owner ----
+// ---- 12. Append guardian owner only ----
 
-// TestAddGuardianOwnerOnly 验证 AddGuardian 的鉴权、去重、上限与阈值不变。
+// TestAddGuardianOwnerOnly verifies the authorization, duplicate check, size
+// limit and that appending never changes the threshold.
 func TestAddGuardianOwnerOnly(cur realm, t *testing.T) {
 	id := makeVault(cur)
 
@@ -455,13 +497,13 @@ func TestAddGuardianOwnerOnly(cur realm, t *testing.T) {
 	expectPanic(t, revive(func() { AddGuardian(cross(cur), id, stranger) }), "already a guardian")
 	expectPanic(t, revive(func() { AddGuardian(cross(cur), id, address("")) }), "guardian must not be zero address")
 
-	// 加到上限，再加一个必须被拒
+	// Fill the set to the limit, then one more must be rejected.
 	for i := 0; len(v.Guardians) < MaxGuardians; i++ {
 		AddGuardian(cross(cur), id, pool[i])
 	}
 	expectPanic(t, revive(func() { AddGuardian(cross(cur), id, pool[10]) }), "guardian count would exceed 10")
 
-	// 恢复期间名单冻结
+	// The set is frozen during a recovery.
 	testing.SetRealm(testing.NewUserRealm(bob))
 	RequestRecovery(cross(cur), id)
 	testing.SetRealm(testing.NewUserRealm(alice))

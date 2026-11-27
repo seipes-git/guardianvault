@@ -6,11 +6,17 @@ import (
 	"chain/runtime/unsafe"
 )
 
-// receivedUgnot 返回本次交易付给本 realm 的 ugnot 数量。
+// receivedUgnot returns the amount of ugnot paid to this realm by the current
+// transaction. The previous call must be a direct EOA call; payments forwarded
+// by an intermediate realm or sent from a MsgRun temporary realm are rejected.
+// This is the only file that imports chain/runtime/unsafe, and unsafe is used
+// solely to read the envelope amount, never to derive identity.
 //
-// 要求上一跳为 EOA 直接调用，拒绝中间 realm 转发与 MsgRun 临时 realm 的付款。
-// 本文件是全项目唯一 import chain/runtime/unsafe 的地方，unsafe 仅用于读取
-// 信封金额，不用于派生身份。
+// Parameters:
+//   - cur: Realm context.
+//
+// Returns:
+//   - int64: Amount paid in ugnot.
 func receivedUgnot(cur realm) int64 {
 	if !cur.Previous().IsUserCall() {
 		panic("payment must come from a direct EOA call")
@@ -18,10 +24,16 @@ func receivedUgnot(cur realm) int64 {
 	return unsafe.OriginSend().AmountOf("ugnot")
 }
 
-// payUgnot 从本 realm 地址向 to 转出 amount ugnot。
+// payUgnot sends amount ugnot from this realm's address to to.
 //
-// banker 只在函数内创建并使用，不得存入状态或返回给调用方：
-// BankerTypeRealmSend 是对 realm 地址的永久授权，而所有金库共用该地址。
+// The banker is created, used and discarded inside this function. It must never
+// be stored in state or returned to a caller: BankerTypeRealmSend is a permanent
+// spending grant over the realm address, which every vault shares.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - to: Recipient address.
+//   - amount: Amount in ugnot.
 func payUgnot(cur realm, to address, amount int64) {
 	b := banker.NewBanker(banker.BankerTypeRealmSend, cur)
 	b.SendCoins(cur.Address(), to, chain.NewCoins(chain.NewCoin("ugnot", amount)))

@@ -2,10 +2,17 @@ package vault
 
 import "strconv"
 
-// CodeVersion 是链上代码的版本标记，用于确认重新部署是否生效。
+// CodeVersion is the on-chain code marker, used to confirm that a redeploy
+// actually took effect.
 const CodeVersion = "0.1.0"
 
-// Render 渲染 gnoweb 页面。path 为空返回索引页，为金库 ID 返回详情页。
+// Render renders the gnoweb page for the given path.
+//
+// Parameters:
+//   - path: Empty for the vault index, or a vault ID for the detail page.
+//
+// Returns:
+//   - string: Markdown page.
 func Render(path string) string {
 	if path == "" {
 		return renderIndex()
@@ -17,7 +24,10 @@ func Render(path string) string {
 	return renderVault(id)
 }
 
-// renderIndex 生成金库列表页。
+// renderIndex renders the vault list page.
+//
+// Returns:
+//   - string: Markdown page.
 func renderIndex() string {
 	out := "# GuardianVault\n\n"
 	out += "A social-recovery vault: guardians can return your funds to the "
@@ -40,12 +50,21 @@ func renderIndex() string {
 	return out + versionLine()
 }
 
-// versionLine 返回页面末尾的代码版本行。
+// versionLine renders the code version footer.
+//
+// Returns:
+//   - string: Markdown line.
 func versionLine() string {
 	return "\n---\n\n_Live code: " + CodeVersion + "_\n"
 }
 
-// renderVault 生成单个金库的详情页。
+// renderVault renders the detail page of one vault.
+//
+// Parameters:
+//   - id: Vault identifier. Returns a not-found page if it is out of range.
+//
+// Returns:
+//   - string: Markdown page.
 func renderVault(id int) string {
 	if id < 0 || id >= len(vaults) {
 		return "# Vault not found\n\nNo vault with ID " + strconv.Itoa(id) + ".\n"
@@ -79,7 +98,13 @@ func renderVault(id int) string {
 	return out
 }
 
-// stateName 返回状态的显示名称。
+// stateName returns the display name of a state.
+//
+// Parameters:
+//   - s: State value.
+//
+// Returns:
+//   - string: Display name.
 func stateName(s VaultState) string {
 	if s == ACTIVE {
 		return "ACTIVE"
@@ -87,7 +112,13 @@ func stateName(s VaultState) string {
 	return "RECOVERING"
 }
 
-// windowText 把秒数格式化为可读时长，如 72 hours、1h 30m。
+// windowText formats a duration in seconds, e.g. 72 hours or 1h 30m.
+//
+// Parameters:
+//   - secs: Duration in seconds.
+//
+// Returns:
+//   - string: Human-readable duration.
 func windowText(secs int64) string {
 	h := secs / 3600
 	m := (secs % 3600) / 60
@@ -110,7 +141,13 @@ func windowText(secs int64) string {
 	return out
 }
 
-// shortAddr 把地址压缩为 g1abc…wxyz 形式。
+// shortAddr compresses an address to the g1abc…wxyz form.
+//
+// Parameters:
+//   - a: Address to compress.
+//
+// Returns:
+//   - string: Compressed address.
 func shortAddr(a address) string {
 	s := a.String()
 	if len(s) <= 12 {

@@ -2,15 +2,23 @@ package vault
 
 import "time"
 
-// 本文件实现全部对外函数，也是唯一的鉴权点。
-//
-// 约定：每个函数首行校验 cur.IsCurrent()，身份一律取自
-// cur.Previous().Address()，所有校验前置到首次写状态之前。
+// This file contains every exported crossing function and is the only place
+// where authorization is decided. Each function verifies cur.IsCurrent() first,
+// derives the caller from cur.Previous().Address(), and validates every
+// precondition before the first state write.
 
-// CreateVault 创建一个金库，调用者成为 owner，返回金库 ID。
+// CreateVault creates a vault and registers the caller as its owner.
 //
-// guardians 为变参并置于末尾：MsgCall 无法传递 []address，重复的 -args
-// 正好对应变参列表。
+// Parameters:
+//   - cur: Realm context.
+//   - threshold: Votes required to execute a recovery; within 1..len(guardians).
+//   - backup: Address that receives the funds and the ownership on recovery.
+//   - windowSecs: Recovery window in seconds; within 3600..2592000.
+//   - guardians: Guardian addresses; 1..10 unique, non-zero addresses. The
+//     variadic form is required because MsgCall cannot encode []address.
+//
+// Returns:
+//   - int: ID of the new vault.
 func CreateVault(cur realm, threshold int, backup address, windowSecs int64, guardians ...address) int {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -26,7 +34,7 @@ func CreateVault(cur realm, threshold int, backup address, windowSecs int64, gua
 	}
 	validateWindow(windowSecs)
 
-	// 复制入参，避免调用方保留并修改底层数组。
+	// Copy the input so the caller cannot mutate the underlying array afterwards.
 	g := make([]address, len(guardians))
 	copy(g, guardians)
 
@@ -43,7 +51,12 @@ func CreateVault(cur realm, threshold int, backup address, windowSecs int64, gua
 	return id
 }
 
-// Deposit 把本次交易附带的 ugnot 记入金库 id。金额取自交易信封，不是参数。
+// Deposit credits the ugnot attached to the current transaction to a vault.
+// The amount is read from the transaction envelope, never from a parameter.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
 func Deposit(cur realm, id int) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -57,7 +70,14 @@ func Deposit(cur realm, id int) {
 	v.Balance += amt
 }
 
-// Withdraw 由 owner 从金库 id 向 to 转出 amount ugnot。仅 ACTIVE 状态可调用。
+// Withdraw sends ugnot from a vault to an arbitrary address. Owner only, and
+// only while the vault is ACTIVE.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
+//   - to: Recipient address; must be non-zero.
+//   - amount: Amount in ugnot; must be positive and not exceed the balance.
 func Withdraw(cur realm, id int, to address, amount int64) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -78,13 +98,20 @@ func Withdraw(cur realm, id int, to address, amount int64) {
 		panic("insufficient balance")
 	}
 
-	// 先记账后转账：payUgnot panic 时整笔交易回滚，不会留下半成品状态。
+	// Debit before paying: a panic in payUgnot rolls back the whole transaction,
+	// so no half-written state can survive.
 	v.Balance -= amount
 	payUgnot(cur, to, amount)
 }
 
-// AddGuardian 由 owner 向名单末尾追加一个守护人，阈值不变。
-// 仅 ACTIVE 状态可调用；地址须非零、不重复，人数不超过 MaxGuardians。
+// AddGuardian appends a guardian to the set without changing the threshold.
+// Owner only, and only while the vault is ACTIVE.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
+//   - guardian: Address to append; must be non-zero, not already present, and
+//     the set must stay within MaxGuardians.
 func AddGuardian(cur realm, id int, guardian address) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -108,8 +135,15 @@ func AddGuardian(cur realm, id int, guardian address) {
 	v.Guardians = append(v.Guardians, guardian)
 }
 
-// SetGuardians 由 owner 整体替换守护人名单与阈值。仅 ACTIVE 状态可调用。
-// 删除守护人只能经此入口，以便与新的阈值共同提交。
+// SetGuardians replaces the whole guardian set and the threshold. Owner only,
+// and only while the vault is ACTIVE. Removing a guardian is possible only
+// through this function, so the threshold is always submitted with the set.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
+//   - threshold: Votes required to execute a recovery; within 1..len(guardians).
+//   - guardians: Guardian addresses; 1..10 unique, non-zero addresses.
 func SetGuardians(cur realm, id int, threshold int, guardians ...address) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -128,7 +162,13 @@ func SetGuardians(cur realm, id int, threshold int, guardians ...address) {
 	v.Threshold = threshold
 }
 
-// SetBackup 由 owner 替换备用地址。仅 ACTIVE 状态可调用。
+// SetBackup replaces the backup address. Owner only, and only while the vault
+// is ACTIVE: the destination is frozen for the duration of a recovery.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
+//   - backup: New backup address; must be non-zero.
 func SetBackup(cur realm, id int, backup address) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -145,8 +185,12 @@ func SetBackup(cur realm, id int, backup address) {
 	v.BackupAddr = backup
 }
 
-// RequestRecovery 将金库切到 RECOVERING 并记录发起时间。任何人可调用。
-// 发起者不自动获得选票。
+// RequestRecovery switches a vault to RECOVERING and starts the window.
+// Callable by anyone; the requestor gains no voting power.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
 func RequestRecovery(cur realm, id int) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -163,8 +207,12 @@ func RequestRecovery(cur realm, id int) {
 	v.Votes = nil
 }
 
-// Vote 记录调用者的一票。
-// 仅 RECOVERING 状态、仅名单内守护人、每人一次，票数不超过阈值。
+// Vote records one vote from a guardian. Each guardian may vote once and the
+// vote count never exceeds the threshold.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
 func Vote(cur realm, id int) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -189,7 +237,12 @@ func Vote(cur realm, id int) {
 	v.Votes = append(v.Votes, caller)
 }
 
-// CancelRecovery 由 owner 取消进行中的恢复，清空票数并回到 ACTIVE。
+// CancelRecovery cancels an open recovery, clears the votes and returns the
+// vault to ACTIVE. Owner only, and only while the vault is RECOVERING.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
 func CancelRecovery(cur realm, id int) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -207,8 +260,13 @@ func CancelRecovery(cur realm, id int) {
 	v.RequestedAt = 0
 }
 
-// Execute 将余额付给备用地址并把 owner 移交给它，随后清空守护人与票数。
-// 任何人可调用；需票数达到阈值且恢复窗口已过。
+// Execute pays the balance to the backup address, transfers the ownership to
+// it, and resets the guardian configuration. Callable by anyone once the
+// threshold is met and the recovery window has elapsed.
+//
+// Parameters:
+//   - cur: Realm context.
+//   - id: Vault identifier.
 func Execute(cur realm, id int) {
 	if !cur.IsCurrent() {
 		panic("spoofed realm")
@@ -229,7 +287,8 @@ func Execute(cur realm, id int) {
 
 	amt := v.Balance
 	v.Balance = 0
-	// 零额转账没有意义，部分实现会直接拒绝，因此余额为零时不调用 banker。
+	// Skip the banker on a zero balance: a zero-value transfer is meaningless
+	// and some implementations reject it.
 	if amt > 0 {
 		payUgnot(cur, v.BackupAddr, amt)
 	}
