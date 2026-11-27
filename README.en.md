@@ -74,7 +74,7 @@ accepts an address as a way of identifying the caller** — only as data.
 
 | Function | Caller | Effect | Constraints |
 |---|---|---|---|
-| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)`; `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
+| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | anyone | Create a vault; caller becomes owner | `1 <= threshold <= len(guardians)` (`threshold = 1` means single point of trust; not blocked); `1 <= len(guardians) <= 10`; no duplicate guardian; `backup` non-zero; `3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)` | anyone | Credit `ugnot` to the vault | Credits only the amount actually attached to the call |
 | `Withdraw(cur, id int, to address, amount int64)` | owner only | Send `ugnot` out of the vault | `ACTIVE` only; `amount > 0`; `amount <= Balance` |
 | `SetGuardians(cur, id int, threshold int, guardians ...address)` | owner only | Replace guardian set and threshold | `ACTIVE` only; same validation as `CreateVault` |
@@ -103,6 +103,25 @@ gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault
 ```
 
 Reads as: threshold 2, backup address, 72-hour window, three guardians.
+
+**Why `threshold` is a parameter, not a formula over the guardian count.** The
+three usual formulas — strict majority, `2/3`, `n-1` — all evaluate to 2 when
+n=3, which is exactly the configuration people actually use (2-of-3). So the
+formula buys nothing where it matters. It differs only at the edges: at n=2 a
+strict majority requires a unanimous vote, so one guardian going dark bricks
+the vault permanently; at n=5, `2/3 = 4` makes recovery practically unusable.
+Whether the threshold should lean toward collusion resistance or toward never
+getting stuck depends on who the guardians are — family, colleagues, a hardware
+wallet — and only the owner can judge that. The contract guarantees just two
+things: the range is valid, and the threshold cannot be changed independently of
+the roster (there is no `SetThreshold`; both are submitted in one call).
+
+The cost is stated plainly: with `threshold = 1` and more than one guardian, the
+remaining guardians are redundant — a single guardian can request and vote
+alone, and only `CancelRecovery` during the window can stop it. That is single
+point of trust. We do not recommend it as a default, but we do not forbid it
+either: a deliberate `1-of-3` backdoor is a legitimate configuration. See
+`OPEN-QUESTIONS.md` D8.
 Variadic parameters must be last, which is why the guardian list sits at the
 end. Verified against a live local chain; see `OPEN-QUESTIONS.md` F12 / F13.
 

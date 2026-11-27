@@ -58,7 +58,7 @@
 
 | 函数                                                                                           | 谁能调     | 作用                                             | 约束                                                                                               |
 | -------------------------------------------------------------------------------------------- | ------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | 任何人     | 创建金库，调用者成为 owner                               | `1 <= threshold <= len(guardians)`；守护人 1–10 个；地址不得重复；`backup` 非零；`3600 <= windowSecs <= 2592000` |
+| `CreateVault(cur, threshold int, backup address, windowSecs int64, guardians ...address) int` | 任何人     | 创建金库，调用者成为 owner                               | `1 <= threshold <= len(guardians)`（`threshold = 1` 即单点信任，合约不拦）；守护人 1–10 个；地址不得重复；`backup` 非零；`3600 <= windowSecs <= 2592000` |
 | `Deposit(cur, id int)`                                                                       | 任何人     | 往金库存入 `ugnot`                                  | 只记入本次调用实际附带的金额                                                                                   |
 | `Withdraw(cur, id int, to address, amount int64)`                                            | 仅 owner | 从金库转出 `ugnot`                                  | 仅 `ACTIVE`；`amount > 0`；`amount <= Balance`                                                      |
 | `SetGuardians(cur, id int, threshold int, guardians ...address)`                             | 仅 owner | 替换守护人名单与阈值                                     | 仅 `ACTIVE`；校验规则同 `CreateVault`                                                                   |
@@ -79,6 +79,10 @@ gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault
 ```
 
 读作：阈值 2、备用地址、窗口 72 小时、守护人三人。变参必须是最后一个参数，所以守护人列表排在末尾。该结论已在本机链上实测，记录见 `OPEN-QUESTIONS.md` F12 / F13。
+
+**为什么 `threshold` 是参数，而不是按人数推导的公式。** 多数派、`2/3`、`n-1` 这三种常见公式在 n=3 上全部等于 2，而 2-of-3 正是实际会用的配置——公式在最有用的地方不产生任何收益。差异只出现在边缘：n=2 时多数派要求全票，任一守护人失联即永久死锁；n=5 时 `2/3 = 4`，门槛高到形同不可用。阈值该偏向「抗串通」还是「不能卡死」，取决于主人选的是谁当守护人，这个判断只能由他自己下。合约只保证两件事：区间合法，以及阈值不能脱离名单单独修改（没有 `SetThreshold`，只能随名单在同一次调用里提交）。
+
+代价同样说清楚：`threshold = 1` 且守护人多于一个时，其余守护人是冗余的——单人即可发起并投票，只有窗口期内的 `CancelRecovery` 能拦。这是单点信任，我们不推荐它作为默认配置，但也不替用户禁掉：`1-of-3` 只为留一条后门本身是正当用法。详见 `OPEN-QUESTIONS.md` D8。
 
 ### 有意省略的功能
 

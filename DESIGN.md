@@ -97,7 +97,7 @@ amt := unsafe.OriginSend().AmountOf("ugnot")
 guardianvault/
 ├── gnomod.toml              # gno = "0.9"；module gno.land/r/<addr>/guardianvault
 ├── guardianvault.gno        # 类型、状态、不变量、内部辅助函数
-├── vault.gno                # 8 个对外 crossing 函数
+├── vault.gno                # 9 个对外 crossing 函数
 ├── render.gno               # Render("") 索引 + Render("<id>") 详情
 ├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
 ├── guardianvault_test.gno   # 11 条测试
@@ -172,6 +172,15 @@ var (
 | I4 | `len(v.Votes) <= v.Threshold` 且 `Votes ⊆ Guardians` | 测试中 |
 | I5 | `Guardians` 去重、长度 1–10；`1 <= Threshold <= len(Guardians)`（新建/改名单时） | 入口处强制 |
 | I6 | `3600 <= WindowSecs <= 2592000` | 创建时强制 |
+
+### 5.3 阈值为什么是参数，而不是公式
+
+`Threshold` 由 owner 在创建 / 改名单时显式传入，合约只校验 `1 <= Threshold <= len(Guardians)`（名单已去重）。既不写死常量，也不按人数自动推导：
+
+- **公式在关键配置上没有差异。** 多数派 `floor(n/2)+1`、`ceil(2n/3)`、`n-1` 在 n=3 上全部等于 2，而 2-of-3 是 Argent / Safe 的事实标准配置——公式在最有用的地方不产生任何收益。差异只在边缘：n=2 时多数派要求全票，任一守护人失联即永久死锁；n=5 时 `2/3 = 4`，门槛高到形同不可用。单一公式无法兼顾「抗串通」与「不能卡死」，而这个取舍取决于守护人是谁，只有 owner 知道。
+- **阈值不单独可改。** 接口里没有 `SetThreshold`，阈值只能与名单在同一次调用（`CreateVault` / `SetGuardians`）中共同提交，因此不存在「名单改了、阈值停在旧值」的失配；去重后人数就是上界，入口强制 `Threshold <= n`，死锁在结构上不可能发生。
+
+取舍：`Threshold = 1` 且 n > 1 是合法的，语义上等于**单点信任**（单人即可发起 + 投票，只有窗口期内的否决权能拦）。不加强制下界，理由见 `OPEN-QUESTIONS.md` D8；README §3 如实标注这一点，不靠默认值假装安全。
 
 ---
 
