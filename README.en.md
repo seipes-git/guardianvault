@@ -7,8 +7,9 @@
 
 **A social-recovery vault for Gno.land.** Register a set of guardians and one
 pre-committed backup address. If you lose your key, your guardians can move the
-funds — but only to that backup address, only after a 72-hour public countdown,
-and only if you do not veto it first.
+funds — but only to that backup address, only after a public countdown has
+elapsed (2 hours in this demo; 24–72 hours is the recommendation on mainnet —
+see §3), and only if you do not veto it first.
 
 ---
 
@@ -98,12 +99,37 @@ called by users through `gnokey` or gnoweb at all. As a variadic parameter,
 repeated `-args` map directly onto the list:
 
 ```
-gnokey maketx call <key> -pkgpath gno.land/r/.../guardianvault -func CreateVault \
-  -args 2 -args <backup-address> -args 259200 \
+gnokey maketx call <key> \
+  -pkgpath gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault -func CreateVault \
+  -args 2 -args <backup-address> -args 7200 \
   -args <guardian-1> -args <guardian-2> -args <guardian-3>
 ```
 
-Reads as: threshold 2, backup address, 72-hour window, three guardians.
+Reads as: threshold 2, backup address, 2-hour window (7200 seconds), three
+guardians.
+
+**Why the window is 2 hours here, not 72.** This changed on 2026-11-27; the
+earlier text presented 72 hours as the default. Nothing in the code changed —
+the window has always been a per-vault parameter (`3600 <= windowSecs <=
+2592000`) and the protocol defines no default value — what changed is the
+recommended value and the demo configuration:
+
+- **On a testnet the parameter exists to make the whole flow observable, not to
+  protect real funds.** The flow ends in `Execute`, which cannot run before the
+  window elapses. onyx rejects forged timestamps, so the wait is real: with 72
+  hours, nobody reviewing the project sees the handover in their session, and
+  the demo video cannot be recorded.
+- **The floor is one hour (D2); 2 hours keeps one step of margin.** Setting the
+  window at the floor puts the recording on a boundary — one retry or one late
+  block and the request has to be reopened, which costs another hour.
+- **Mainnet should still use 24–72 hours.** The window exists to give an owner
+  who still holds the key time to react, and an owner may be asleep, travelling
+  or offline. Two hours is only enough when someone is watching the demo; do not
+  carry it into a mainnet configuration.
+- **No constraint was touched.** The range, the state machine and the
+  `Execute` precondition are unchanged, and a vault's window is fixed at creation
+  (§3, "deliberately omitted"), so vaults already on chain keep the 72-hour
+  window they were created with.
 
 **Why `threshold` is a parameter, not a formula over the guardian count.** The
 three usual formulas — strict majority, `2/3`, `n-1` — all evaluate to 2 when
@@ -201,7 +227,7 @@ type Vault struct {
     BackupAddr   address    // the only possible recovery destination
     Guardians    []address  // owner-managed, frozen while recovering
     Threshold    int        // M
-    WindowSecs   int64      // default 72h, owner-set at creation
+    WindowSecs   int64      // window length, owner-set at creation (no default; 2h in the demo)
     Balance      int64      // ugnot credited by Deposit, debited by Withdraw/Execute
 
     State        VaultState // ACTIVE | RECOVERING
@@ -377,7 +403,7 @@ connected device can notice and veto.
 | Browser | <https://onyx.testnets.gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault> |
 | On-chain code version | `0.2.0` (every rendered page footer shows `Live code:`, so it can be matched against a commit) |
 | First deployment | 2026-11-27, block 1451853, activated after gpao approval |
-| Demo data on chain | Vault #0 (2 of 3, 72 hours, 2 GNOT) and #1 (2 of 2, 1 hour, 0.5 GNOT, **recovery in progress**) |
+| Demo data on chain | Vault #0 (2 of 3, 72 hours, 2 GNOT), #1 (2 of 2, 1 hour, 0.5 GNOT, **recovery in progress**) and #2 (2 of 3, **2 hours**, 0.2 GNOT, the recommended value from §3) |
 
 Code status:
 
