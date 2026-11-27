@@ -1,6 +1,13 @@
-package guardianvault
+package vault
 
 import "strconv"
+
+// CodeVersion 是链上代码的版本标记，随每次重部署递增。
+//
+// 它存在的理由是「可观测」：private realm 允许原地覆盖（见 scripts/deploy.sh），
+// 而 gnoweb 不会告诉你当前看到的是第几版代码 —— 覆盖是否真的生效，
+// 只能靠渲染输出里这个字符串来证明。评审与复查都能据此对齐链上代码与仓库 commit。
+const CodeVersion = "0.1.0"
 
 // Render 是 gnoweb 的入口。path 是 realm 之后的 URL 路径：
 //
@@ -26,7 +33,7 @@ func renderIndex() string {
 	out += "and can never send them anywhere else.\n\n"
 
 	if len(vaults) == 0 {
-		return out + "*No vaults yet.*\n"
+		return out + "*No vaults yet.*\n" + versionLine()
 	}
 
 	out += "**Vaults:** " + strconv.Itoa(len(vaults)) + "\n\n"
@@ -38,7 +45,12 @@ func renderIndex() string {
 		out += "| " + strconv.FormatInt(v.Balance, 10) + " "
 		out += "| " + stateName(v.State) + " |\n"
 	}
-	return out
+	return out + versionLine()
+}
+
+// versionLine 把链上代码版本附在页面末尾，用来分辨覆盖是否生效。
+func versionLine() string {
+	return "\n---\n\n_Live code: " + CodeVersion + "_\n"
 }
 
 func renderVault(id int) string {

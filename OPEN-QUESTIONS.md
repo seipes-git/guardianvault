@@ -2,7 +2,7 @@
 
 两份清单。**A 区**在写代码之前必须有答案。**B 区**在对应阶段之前解决即可，不阻塞骨架。
 
-> **2026-11-27 更新：A 区已全部解决（F1–F17，均附源码原文或实测记录）。**
+> **2026-11-27 更新：A 区已全部解决（F1–F19，均附源码原文或实测记录）。** 其中 F18 为 onyx 部署链路，F19 为 private 包的重部署语义 —— 两条都是实际跑链得出的，不是读文档。
 > 技术设计草案见 `DESIGN.md`。
 
 ---
@@ -224,7 +224,7 @@ Deposit(cross(cur), id)     // 记账 1000，realm 也真有 1000
 > 1. PA (personal-address) namespaces — `gno.land/{r,p}/<addr>/*` — the deployer's address string equals the namespace literal. Anyone can deploy under their own address.
 > 2. Registered-name namespaces — `gno.land/{r,p}/<name>/*` — r/sys/users has a (name → addr) mapping …
 
-onyx 在创世时用 `names.Enable` 打开了校验（`misc/deployments/onyx.gno.land/README.md`：`Namespace enforcement: r/sys/names.Enable runs as a genesis MsgCall`）。所以 `gno.land/r/dev/guardianvault` 会被拒，包路径已改为 `gno.land/r/g1rq2w5m…/guardianvault`。
+onyx 在创世时用 `names.Enable` 打开了校验（`misc/deployments/onyx.gno.land/README.md`：`Namespace enforcement: r/sys/names.Enable runs as a genesis MsgCall`）。所以 `gno.land/r/dev/guardianvault` 会被拒，包路径已改为 `gno.land/r/g1rq2w5m…/vault`。
 
 **gpao 不是可选环节。** `contribs/gpao/README.md`：inert 策略下「anyone may submit a package with MsgAddPackage, but it is stored **inert** — not typechecked, not executed, not importable. A package only becomes active once an address in the chain's PkgApprovers param sends MsgEnablePackage」；onyx 的 `pkg_approvers` 只有 gpao 一个地址（`g1yaee4f…`）。所以流程是：提交 → 等 gpao 验证并广播激活 → 再用 `vm/qpkg_json` 确认。
 
@@ -233,6 +233,51 @@ onyx 在创世时用 `names.Enable` 打开了校验（`misc/deployments/onyx.gno
 **faucet 需要人机验证。** 页面 `https://faucet.gno.land` 是 Faucet Hub（带 reCAPTCHA）；其 onyx 后端 `https://faucet.onyx.testnets.gno.land` 是 JSON-RPC，方法 `drip`，参数 `["<addr>", "<amount>"]`，但裸调返回 `401 unable to verify IP request, invalid number of requests`。**首次领币必须由人在浏览器完成，脚本无法代劳。**
 
 **空账户下的模拟结果**（`scripts/deploy.sh --dry-run`）：交易组装、签名、RPC 全部通过，最后停在 `std.UnknownAddressError: account g1rq2w5m… does not exist`。这说明除余额外链路无误，领到币即可直接提交。
+
+**部署结果（2026-11-27 实测）**：领到 300 GNOT 后一次成功。
+
+| 项 | 值 |
+|---|---|
+| 首次部署 | 高度 1451853，tx `JwBCOWaI0k1lo+5or+rs+HY1Yps788R3XOLabsH2Hg0=`，gas used 29,099,186 |
+| gpao 激活耗时 | **25–60 秒**（首次约 27 秒；另一次更新因验证耗时排队约 60 秒） |
+| 激活判定 | `vm/qinertpaths` 里不再出现该路径；`vm/qrender` 能返回页面 |
+| 公开访问 | `https://onyx.testnets.gno.land/r/g1rq2w5m…/vault` HTTP 200（索引页与详情页均 200） |
+| 手续费 | addpkg 约 30,555 ugnot，建库约 2,481,101 gas，存款约 3,410,599 gas。300 GNOT 足够整轮开发 |
+
+**查询包状态要用 `vm/qinertpaths`，不是 `vm/qpkg_json`。** 后者对 inert 包直接报 `package not found`，无法区分「没上链」与「在等审批」；`qinertpaths` 是唯一能分辨这两者的只读入口（`handler.go:115`）。另注意 `vm/qpackage` 这个端点**不存在**（实测 `unknown vm query endpoint`）。
+
+---
+
+### F19 · 公开包上链即永久冻结，只有 `private = true` 的包能原地更新（实测）
+
+**链上没有 `updatepkg` / `deletepkg`。** `gnokey maketx --help` 的子命令只有 `send / session / addpkg / enablepkg / rejectpkg / call / run`，其中 `rejectpkg` 只对 inert 包有效。
+
+重部署的判定在 `gno.land/pkg/sdk/vm/keeper.go:894`：
+
+```go
+if !pv.Private {
+    return ErrPkgAlreadyExists("package already exists: " + pkgPath)
+}
+```
+
+`keeper_inert.go:196` 是同一规则的 inert 分支（`if perr != nil || !liveGm.Private`）。所以：
+
+- **公开包一旦激活就不可覆盖**，连内容完全相同的重提交也会被拒。
+- `private = true` 的包允许被**它的 creator 地址**覆盖（`keeper_private_redeploy_test.go` 的标题即 `PrivateRedeployIsCreatorBound`）。
+- 这是**单向门**：`keeper.go:753` 的 `if priorPrivate && !gm.Private` 禁止 private 包再被公开包替换。
+- `private` 必须是 realm 路径（`keeper.go:756`），`r/` 符合。
+- **`private` 不限制调用，也不限制源码读取。** gnoweb 里 `Private` 只用于显示一枚标记（`components/overview_build.go:271`），没有任何读取控制。审批流程与其他包完全相同，同样走 inert + gpao。
+
+**实测结论**（本机，onyx-1）：
+
+1. 先部署了公开的 `…/guardianvault`，随后确认它无法被覆盖 —— 只能换路径。
+2. 把 `gnomod.toml` 改成 `private = true` 并部署到 `…/vault`，一次通过。
+3. 原样重部署同一个 private 包：**成功**（高度 1451880），说明内容未变也不会撞 cache 拒绝。
+4. 改 `render.gno` 加一行版本标记后重部署（高度 1451905），在审批等待期间渲染出的**仍是旧版**；约 60 秒后 `_Live code: 0.1.0_` 出现 —— 覆盖确认生效，且更新期间旧版本持续对外服务，不造成停机。
+
+因此本项目选择 `private = true` + 短路径 `vault`：W4 修 bug、W5 改界面都能覆盖同一地址，链接永久不变。代价是 gnoweb 上会显示 private 标记，这一点在 README §10 里已如实说明。
+
+**顺带一条硬约束：包名必须等于路径最后一段。** `gno lint` 会直接拦下 `package name "guardianvault" does not match path element "vault"`（`code=gnoPackageNameMismatchError`）。所以改用 `/vault` 时，五个 `.gno` 文件的 `package` 声明一并改为 `vault`；文件名保持不变（Gno 不要求文件名匹配包名）。
 
 ---
 
@@ -276,6 +321,7 @@ onyx 在创世时用 `names.Enable` 打开了校验（`misc/deployments/onyx.gno
 | D7 | `CreateVault` / `SetGuardians` 的守护人列表改为**变参且置于末尾** | `MsgCall` 传不了 `[]address`（F12），原签名用户与评委都调不动。变参已实测可用（F13）。函数总数后因 D9 增为 10 个 | 已确认（2026-11-27） |
 | D8 | 阈值由调用方显式传入，只约束 `1 <= threshold <= len(guardians)`；**不写死常量、不按人数自动推导、也不设强制下界** | 见下方「D8 的取舍」 | 已确认（2026-11-27） |
 | D9 | 新增 `AddGuardian(cur, id, guardian)`：仅 owner、仅 `ACTIVE`，只追加、不改阈值；**不提供对称的 `RemoveGuardian`** | 加人是高频操作，而 `SetGuardians` 要求整份名单重抄（抄错一个就是永久性配置错误）；追加只让 N 变大、`threshold <= N` 恒成立，只会让凑票更容易；删除会把 N 减到低于 M，属永久死锁方向，必须与阈值一起提交 | 已确认（2026-11-27） |
+| D10 | 链上包路径定为 `gno.land/r/g1rq2w5m…/vault`，且 `gnomod.toml` 带 `private = true` | 公开包上链即永久冻结（F19），而 W4 要修 bug、W5 要改 `render.gno`，必须能覆盖同一地址。`private` 只约束「谁能重部署」，不限制调用与源码读取；代价是 gnoweb 显示一枚 private 标记，已在 README §10 如实写明 | 已确认（2026-11-27） |
 
 ### D6 的口径（用户原话，作为范围定义，不再讨论）
 

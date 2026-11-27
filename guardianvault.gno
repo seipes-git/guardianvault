@@ -1,4 +1,4 @@
-package guardianvault
+package vault
 
 // VaultState 是金库的状态机。v1 只有两态，刻意保持单线：
 //

@@ -339,22 +339,74 @@ connected device can notice and veto.
 
 ## 9. Status
 
-**Design stage.** This README is the specification; no realm code exists yet.
-The interface above has been revised against the original design to close the
-two defects noted in §7. Toolchain version and a small number of Gno API
-details are pending verification against the current release — see
-`OPEN-QUESTIONS.md`.
+**Deployed to the onyx-1 testnet and publicly reachable.**
 
-## 10. Development
+| Item | Value |
+|---|---|
+| Realm path | `gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault` |
+| Browser | <https://onyx.testnets.gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault> |
+| On-chain code version | `0.1.0` (every rendered page footer shows `Live code:`, so it can be matched against a commit) |
+| First deployment | 2026-11-27, block 1451853, activated after gpao approval |
 
-Requires the Gno toolchain inside WSL on Windows.
+Code status:
 
-```
-gno mod init gno.land/r/<your-g1-address>/guardianvault
-gno fmt ./...
+- All 10 crossing functions from §3 are implemented, together with the state
+  machine in §4 and the invariants in §5.
+- Verified on the **real onyx-1 chain**: vault creation, deposit, withdrawal
+  (funds actually leave the realm and land at the destination), adding a
+  guardian; plus non-owner configuration changes, duplicate guardians, guardian
+  changes during recovery, over-withdrawal, double voting, non-guardian voting,
+  and executing before the window elapses — each panics exactly as specified.
+- The full recovery path (request → threshold met → window elapsed → handover)
+  cannot be accelerated on a live chain: the minimum window is one hour and the
+  testnet does not accept forged timestamps. It is verified in unit tests by
+  advancing block time with `testing.SetContext`, rather than by waiting.
+- Of the 12 attack-path tests in §7, one ships with the code today (a
+  create-and-deposit smoke test). The remaining 11 land as `_test.gno` cases in
+  W4. **That table is a commitment list, not a claim of current coverage**, and
+  it will be reconciled with the code before submission.
+
+## 10. Development and deployment
+
+Inside WSL (toolchain `gno v1.8.0`, the same version `onyx-1` runs):
+
+```sh
+gno fmt -w .
 gno lint ./...
 gno test ./...
 gnodev .          # http://localhost:8888
 ```
 
-Deployment targets `onyx-1` via `gnokey maketx addpkg`.
+Deployment to onyx-1 is a one-liner, not a hand-assembled command:
+
+```sh
+sh scripts/deploy.sh --dry-run   # simulate only, no broadcast
+sh scripts/deploy.sh             # first deployment
+sh scripts/deploy.sh --update    # overwrite the existing package, same URL
+```
+
+The four constraints below were **established by actually running against the
+chain**, not by reading docs. Violating any of them is rejected, and the error
+messages do not make the cause obvious:
+
+1. **The package path must be `gno.land/r/<your own address>/<name>`.** onyx
+   has enforced the `r/sys/names` check since genesis; public prefixes such as
+   `gno.land/r/dev/...` are always rejected.
+2. **The package name must equal the last path segment.** Path `vault` means
+   `package vault`; otherwise `gno lint` refuses the source outright.
+3. **`gnomod.toml` needs `private = true` to allow in-place updates.** There is
+   no `updatepkg` subcommand; the redeploy guard in `sdk/vm/keeper.go:894` only
+   waives the already-exists refusal for private packages, so a public package is
+   frozen the moment it lands. `private` only governs *who may redeploy*, bound
+   to the deployer's address: it restricts neither who may call the realm nor who
+   may read its source.
+4. **A submitted package is inert until gpao approves it.** Measured at 25–60
+   seconds. While approval is pending the previous version keeps serving, so an
+   update causes no downtime. This is also why deployment was pulled forward to
+   W3: it depends on an external process and must not be left until the last day.
+
+One more trap worth naming: `addpkg` collects its source directory with **no
+filter for `_test.gno`** (`gnovm/pkg/gnolang/mempackage.go:744` literally reads
+`// include all files.`). Pointing it at the repository root uploads the test
+files too and pays storage deposit for them. `deploy.sh` copies out a staging
+directory containing only `gnomod.toml` and the production `.gno` files first.

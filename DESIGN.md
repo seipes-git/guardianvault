@@ -95,18 +95,21 @@ amt := unsafe.OriginSend().AmountOf("ugnot")
 
 ```
 guardianvault/
-├── gnomod.toml              # gno = "0.9"；module gno.land/r/<addr>/guardianvault
-├── guardianvault.gno        # 类型、状态、不变量、内部辅助函数
+├── gnomod.toml              # gno = "0.9"；module gno.land/r/<addr>/vault；private = true
+├── guardianvault.gno        # 类型、状态、不变量、内部辅助函数（package vault）
 ├── vault.gno                # 10 个对外 crossing 函数
-├── render.gno               # Render("") 索引 + Render("<id>") 详情
+├── render.gno               # Render("") 索引 + Render("<id>") 详情 + 链上版本标记
 ├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
-├── guardianvault_test.gno   # 12 条测试
+├── guardianvault_test.gno   # 测试；W4 扩至 README §7 的 12 条矩阵
+├── scripts/deploy.sh        # onyx-1 部署 / 覆盖更新（含暂存目录与被拒原因注释）
 ├── README.md                # 中文工作版
 ├── README.en.md             # 英文投稿底稿
 └── OPEN-QUESTIONS.md        # 技术事实与决策记录
 ```
 
 拆 4 个源码文件的理由：`payment.gno` 隔离 `unsafe`，让「唯一合法使用点」在评审时一眼可见；`vault.gno` 是状态机本体，短而完整，便于逐行核对；`guardianvault.gno` 只放数据与不变量。
+
+`package` 名是 `vault` 而非 `guardianvault`，因为 `gno lint` 强制包名等于包路径最后一段；文件名保持 `guardianvault.gno` 不影响（Gno 不要求二者一致），它标的是「本项目的数据层」。部署形态（路径命名空间、`private` 与重部署、gpao 审批）见 README §10。
 
 ### 4.2 分层与调用方向
 

@@ -1,4 +1,4 @@
-package guardianvault
+package vault
 
 import "time"
 

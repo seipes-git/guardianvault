@@ -263,22 +263,46 @@ Balance:     12.5 GNOT
 
 ## 9. 当前状态
 
-**设计阶段。** 本文档即规格书，realm 代码尚未开始。
+**已部署到 onyx-1 测试网并可访问。**
 
-- 接口已相对原始交接文档修订完毕，修掉 §7 提到的两个缺陷；六项设计决策（D1–D6）已于 2026-11-27 确认，接口**冻结**，后续改动需重新过一遍 §7 测试矩阵。
-- 适用范围已明确定义为「私钥丢失 / 不可访问」，不含私钥被盗，见 §6.1。
-- 工具链版本与少数 Gno API 事实已核实一批（2026-11-27 查源码），记录在 `OPEN-QUESTIONS.md` 的「已核实事实」F1–F7。**A1（窗口期能否测试）已解决：能，且可精确控制时间。** 仍开放的是 A2（原生 ugnot 进出 realm 的确切路径）。
+| 项 | 值 |
+|---|---|
+| Realm 路径 | `gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault` |
+| 浏览地址 | <https://onyx.testnets.gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault> |
+| 链上代码版本 | `0.1.0`（每个渲染页脚都显示 `Live code:`，可与仓库 commit 对齐） |
+| 首次部署 | 2026-11-27，区块高度 1451853，gpao 审批通过后激活 |
 
-## 10. 开发环境
+代码状态：
 
-Windows 下需在 WSL 中运行 Gno 工具链。
+- §3 的 10 个 crossing 函数全部实现，§4 状态机与 §5 不变量在位。
+- 已在 **onyx-1 真实链上**验证：建库、存款、取款（资金确实划转到目标地址）、追加守护人；以及非 owner 改名单、重复守护人、恢复期间改名单、超额取款、重复投票、非守护人投票、窗口未到期执行 —— 每条都按预期 panic，文案与 §7 一致。
+- 完整恢复流程（发起 → 满票 → 窗口到期 → 移交）在真实链上无法加速：窗口下限是 1 小时，测试网不接受伪造时间。该路径在单元测试中用 `testing.SetContext` 推进区块时间验证通过，不靠人肉等待。
+- §7 的 12 条攻击路径矩阵目前只有 1 条随代码常驻（建库 + 存款的冒烟测试）。其余 11 条在 W4 逐条落地为 `_test.gno`。**这张表是承诺清单，不是既成事实**，投稿前会与代码对齐。
 
-```
-gno mod init gno.land/r/<你的-g1-地址>/guardianvault
-gno fmt ./...
+## 10. 本地开发与部署
+
+WSL 内（工具链 `gno v1.8.0`，与 `onyx-1` 同版本）：
+
+```sh
+gno fmt -w .
 gno lint ./...
 gno test ./...
 gnodev .          # http://localhost:8888
 ```
 
-部署目标 `onyx-1`，命令 `gnokey maketx addpkg`。
+部署到 onyx-1 用一步脚本，不用手拼命令：
+
+```sh
+sh scripts/deploy.sh --dry-run   # 只模拟，不广播
+sh scripts/deploy.sh             # 首次部署
+sh scripts/deploy.sh --update    # 覆盖已有包，链接不变
+```
+
+四条约束都是**在链上实测得出**的，不是照文档猜的 —— 违反任一条都会被链拒绝，且报错文案不直观：
+
+1. **包路径只能是 `gno.land/r/<自己的地址>/<name>`。** onyx 自创世块起启用 `r/sys/names` 校验，`gno.land/r/dev/...` 这类公共前缀一律拒绝。
+2. **包名必须等于路径最后一段。** 路径叫 `vault`，`package` 就必须是 `vault`，否则 `gno lint` 直接拦下。
+3. **`gnomod.toml` 必须带 `private = true` 才能原地更新。** 链上没有 `updatepkg`；`sdk/vm/keeper.go:894` 的重部署判定是「只有 private 包允许被覆盖」，公开包上链即永久冻结。`private` 的语义仅限「谁可以重部署」，由部署者地址绑定：不限制任何人调用，也不限制源码读取。
+4. **提交后包处于 inert 状态，要等 gpao 审批才激活。** 实测 25–60 秒；未激活期间旧版本继续对外服务，因此更新不会造成停机。这也是本项目把部署提前到 W3 的原因 —— 它依赖外部进程，不能押到截止前一天。
+
+另有一个容易踩的细节：`addpkg` 打包源目录时**不过滤 `_test.gno`**（`gnovm/pkg/gnolang/mempackage.go:744` 的注释就是 `// include all files.`）。直接指向仓库根目录会把测试文件一起上链，多付存储押金。`deploy.sh` 先复制出一个只含 `gnomod.toml` 与生产 `.gno` 的暂存目录，再打包。
