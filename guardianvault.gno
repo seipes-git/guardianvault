@@ -1,13 +1,10 @@
 package vault
 
-// VaultState 是金库的状态机。v1 只有两态，刻意保持单线：
+// VaultState 表示金库状态。
 //
-//	ACTIVE ──RequestRecovery──▶ RECOVERING ──Execute──▶ ACTIVE（归属已转移）
+//	ACTIVE ──RequestRecovery──▶ RECOVERING ──Execute──▶ ACTIVE
 //	   ▲                             │
 //	   └──────CancelRecovery─────────┘
-//
-// 没有 PAUSED / FROZEN / DISPUTED。每多一态，就要多定义「谁能从这一态
-// 走到哪一态」，而本项目的目标是把一条路径做对，不是把状态图铺满。
 type VaultState int
 
 const (
@@ -15,12 +12,7 @@ const (
 	RECOVERING
 )
 
-// 参数边界。三条都是「不设就会静默失效」的类型，而不是锦上添花：
-//
-//   - WindowSecs 若允许 0，时间锁整层消失，否决权退化为与守护人抢速度；
-//   - Guardians 若允许重复地址，threshold 可能高于去重后人数，
-//     恢复在数学上永远不可达 —— 一次永久且无声的死锁；
-//   - MaxGuardians 防的是「名单长到没法逐个核对」这种可用性陷阱。
+// 参数边界。
 const (
 	MinWindowSecs = int64(3600)    // 1 小时
 	MaxWindowSecs = int64(2592000) // 30 天
@@ -29,11 +21,7 @@ const (
 
 // Vault 是一个金库的全部状态。
 //
-// 余额用内部 int64 记账，而不是持有 token 句柄或去问 banker —— 这不是
-// 风格选择，而是唯一正确做法：同一 realm 下的所有 vault 共用一个 realm
-// 地址，banker.GetCoin(realmAddr) 拿到的是合计值，无法区分单个 vault。
-//
-// 本类型在 /r/ 中声明，任何对外边界都不得以指针形式返回它。
+// Balance 为内部记账：所有金库共用同一个 realm 地址，banker 只能取到合计余额。
 type Vault struct {
 	ID         int
 	Owner      address
@@ -45,21 +33,17 @@ type Vault struct {
 
 	State       VaultState
 	Requestor   address
-	RequestedAt int64 // unix 秒，取自 time.Now().Unix()
+	RequestedAt int64 // unix 秒
 	Votes       []address
 
 	RecoveryCount   int
 	LastRecoveredAt int64
 }
 
-// vaults 是唯一的状态容器。未导出，外部只能经函数访问。
-//
-// ID == 索引，且只增不删（Execute 是重置不是删除），所以 vaults[id]
-// 恒成立，mustGet 只需一次边界检查。省掉一张 map，也省掉「map 与 slice
-// 不一致」这类状态 bug。
+// vaults 保存全部金库。ID 等于下标且只增不删，因此 vaults[id] 恒成立。
 var vaults []*Vault
 
-// mustGet 按 ID 取金库，越界即 panic。
+// mustGet 返回指定 ID 的金库，越界时 panic。
 func mustGet(id int) *Vault {
 	if id < 0 || id >= len(vaults) {
 		panic("no such vault")
@@ -67,15 +51,14 @@ func mustGet(id int) *Vault {
 	return vaults[id]
 }
 
-// requireOwner 断言调用者是 owner。
-// 身份只从 cur.Previous() 派生，从不接受地址参数。
+// requireOwner 断言调用者为 owner。身份取自 cur.Previous()。
 func requireOwner(cur realm, v *Vault) {
 	if cur.Previous().Address() != v.Owner {
 		panic("caller is not the owner")
 	}
 }
 
-// isGuardian 报告 addr 是否在该金库的守护人名单内。
+// isGuardian 报告 addr 是否在守护人名单内。
 func (v *Vault) isGuardian(addr address) bool {
 	for _, g := range v.Guardians {
 		if g == addr {
@@ -85,9 +68,7 @@ func (v *Vault) isGuardian(addr address) bool {
 	return false
 }
 
-// hasVoted 报告 addr 是否已投过票。
-// 投票按地址去重，因此名单里若出现重复地址，threshold 可能永不可达 ——
-// 这正是 validateGuardians 必须去重的原因。
+// hasVoted 报告 addr 是否已投票。
 func (v *Vault) hasVoted(addr address) bool {
 	for _, a := range v.Votes {
 		if a == addr {
@@ -99,14 +80,7 @@ func (v *Vault) hasVoted(addr address) bool {
 
 // validateGuardians 校验守护人名单与阈值。
 //
-// 阈值是调用方给的自由参数，只约束「凑得满」，不按人数推导公式：多数派 /
-// 2/3 / n-1 在 n=3 上都是 2，公式在最常用的配置上没有任何收益，却在 n=2 时
-// 要求全票（一人失联即死锁）、n=5 时要求 4 票（形同不可用）。取舍理由见
-// README §3 与 OPEN-QUESTIONS D8。这里只守两条硬线：区间合法、名单去重。
-//
-// 去重是这里最要紧的一条：投票按地址去重（hasVoted），若名单含重复地址
-// 且 threshold 高于去重后人数，恢复将永远凑不满票 —— 金库永久死锁，
-// 且创建时不会有任何报错，只有真出事那天才暴露。
+// 要求 1..MaxGuardians 个非零且互不重复的地址，且 1 <= threshold <= 人数。
 func validateGuardians(guardians []address, threshold int) {
 	n := len(guardians)
 	if n < 1 || n > MaxGuardians {
@@ -127,8 +101,7 @@ func validateGuardians(guardians []address, threshold int) {
 	}
 }
 
-// validateWindow 校验恢复窗口长度。
-// 下限 1 小时、上限 30 天：0 会让时间锁整体失效，过长则守护人自己也记不住。
+// validateWindow 校验窗口长度，合法范围 [MinWindowSecs, MaxWindowSecs]。
 func validateWindow(windowSecs int64) {
 	if windowSecs < MinWindowSecs || windowSecs > MaxWindowSecs {
 		panic("windowSecs must be within 3600..2592000")

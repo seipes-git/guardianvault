@@ -40,7 +40,7 @@ amt := unsafe.OriginSend().AmountOf("ugnot")
 因此 `banker.GetCoin(realmAddr, "ugnot")` 是全部金库的合计，无法区分单个 vault。
 **内部 `Balance int64` 记账不是优化，是唯一正确做法。**
 
-推论（必须写进代码注释和测试）：
+推论（代码中标注，并用测试固定）：
 
 - 一个 vault 的记账错误会污染全部金库，因为钱在同一个池子里。
 - 不变量只能写成 `sum(Balance) <= 链上余额`，永远不可能写成 `==`：任何人都能往 realm 地址打钱而不走 `Deposit`。
