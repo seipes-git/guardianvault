@@ -320,17 +320,39 @@ func Render(path string) string {
 
 | 层 | 内容 | 工具 |
 |---|---|---|
-| 主 | 12 条 `_test.gno`，覆盖 README §7 全部攻击路径 | `gno test` |
-| 辅 | 1 条记账不变量测试（I1）+ 1 条状态不变量测试（I2/I3） | `gno test` |
-| 时间推进 | `testing.GetContext()` 取上下文 → 改 `Time` → `SetContext()` 写回。**不用 `SkipHeights`**，因为它会重建 Context 把调用者清零（F2） | `testing` |
-| 存款构造 | `testing.IssueCoins(realmAddr, …)` + `testing.SetOriginSend(…)` 两条同时设，保证「链上余额」与「信封」一致 | `testing`（已实测，见 F17） |
-| 可选 | 1 条 filetest 用 `SEND:` 指令走真实转账路径，作为对单元测试的交叉验证 | `gno test`（filetest API 不稳定，只作加分项） |
+| 主 | **13 条 `_test.gno`**：README §7 的 12 条攻击矩阵 + 1 条建库存款冒烟。`gno test -v` 可逐条核对 | `gno test` |
+| 变异验证 | 去掉 `Vote` 的重复投票检查、`Execute` 的窗口检查 → 3 条测试立即失败，改回即全绿。**证明测试在检验行为，而不是复述实现** | 手工，2026-11-27 已做 |
+| 辅 | 1 条记账不变量（I1：`sum(Balance) <= 链上余额`）+ 1 条状态不变量（I2/I3） | **尚未实现**，见 §8 |
+| 时间推进 | `testing.GetContext()` → 改 `Time` → `SetContext()`。不用 `SkipHeights`（会重建 Context 清掉调用者，F1） | `testing` |
+| 存款构造 | `testing.IssueCoins(chain.PackageAddress(realmPath), …)` + `testing.SetOriginSend(…)` 两条同时设 | `testing`（F17） |
+| 跨 realm 断言 | panic 必须用 `revive(func(){…})` 捕获，普通 `recover()` 跨不过 realm 边界 | `testing` |
 
-### 测试辅助函数草案
+### 7.1 三个踩过的坑（写测试时必须避开）
 
 ```gno
-func asUser(addr address) { testing.SetOriginCaller(addr) }
+// ❌ 不能封装。SetRealm 把 override 绑定到「调用它的那一帧」
+//    （context_testing.go 里按 m.NumFrames()-4 定位），封装后只作用于
+//    helper 帧，返回即失效，cur.Previous() 退回成包自身 realm。
+func asUser(addr address) { testing.SetRealm(testing.NewUserRealm(addr)) }
 
+// ✅ 内联在需要生效的那一帧
+testing.SetRealm(testing.NewUserRealm(alice))
+Deposit(cross(cur), id)
+
+// ❌ 不能用 cur.Address() 取 realm 地址：SetRealm 会把当前帧的 cur
+//    改写成被切换的身份，此后 cur.Address() 拿到的是那个 EOA。
+testing.IssueCoins(cur.Address(), coins)
+
+// ✅ 从包路径派生
+testing.IssueCoins(chain.PackageAddress(realmPath), coins)
+
+// ⚠️ GetContext() 不返回 CurrentRealm（字段存在但从不填充），所以
+//    SetOriginSend / SetHeight / SetContext 之后要重新 SetRealm。
+```
+
+时间推进本身仍可封装（它只读写 Context，不涉及帧）：
+
+```gno
 func advance(secs int64) {
     ctx := testing.GetContext()
     ctx.Time = ctx.Time.Add(time.Duration(secs) * time.Second)

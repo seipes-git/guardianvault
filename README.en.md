@@ -265,6 +265,9 @@ this protocol keeps a single state axis and declines delayed guardian rotation.
 This is the technical-quality evidence. Each test asserts that a specific
 attack path panics, or that a legitimate path succeeds.
 
+All 12 below are implemented in `guardianvault_test.gno`; run `gno test -v` to
+see them one by one.
+
 | # | Test | Asserts | Attack neutralised |
 |---|---|---|---|
 | 1 | `TestThresholdNotReached` | With M=2 and 1 vote, `Execute` panics | One guardian acts alone |
@@ -361,10 +364,13 @@ Code status:
   cannot be accelerated on a live chain: the minimum window is one hour and the
   testnet does not accept forged timestamps. It is verified in unit tests by
   advancing block time with `testing.SetContext`, rather than by waiting.
-- Of the 12 attack-path tests in §7, one ships with the code today (a
-  create-and-deposit smoke test). The remaining 11 land as `_test.gno` cases in
-  W4. **That table is a commitment list, not a claim of current coverage**, and
-  it will be reconciled with the code before submission.
+- All 12 attack-path tests from §7 ship as `_test.gno` cases, plus a smoke test —
+  13 in total, each visible via `gno test -v`.
+- **Mutation-tested**: removing the duplicate-vote check in `Vote` and the window
+  check in `Execute` makes three tests fail immediately (`TestDuplicateVote`,
+  `TestWindowNotElapsed`, `TestFailedExecuteRollsBack`), and restoring them turns
+  the suite green again. The tests check behaviour rather than restating the
+  implementation.
 
 ## 10. Development and deployment
 

@@ -281,6 +281,64 @@ if !pv.Private {
 
 ---
 
+### F20 · 测试里 `SetRealm` 的作用域是「帧」而不是「上下文」，三个连带陷阱（实测）
+
+写 W4 测试时连续踩了三个坑，症状都不指向根因，记下来免得重犯。
+
+**① `SetRealm` 绑定到调用它的那一帧，所以不能封装成 helper。**
+
+`gnovm/tests/stdlibs/testing/context_testing.go` 里的定位逻辑：
+
+```go
+// We want to set the Realm of the frame where testing.SetRealm is being called, hence -3-1.
+for i := m.NumFrames() - 4; i >= 0; i-- {
+    if fr := m.Frames[i]; fr.Func != nil && fr.Func.PkgPath != "testing" {
+        frameIdx = i
+        break
+    }
+}
+```
+
+它从 `NumFrames()-4` 开始**向更早的帧**找第一个不属于 `testing` 包的帧，把 `ctx.RealmFrames[frameIdx]` 设成 override。
+
+后果：在 `func asUser(a address) { testing.SetRealm(...) }` 里调用时，往上找会跳过 helper 自己、落到**调用 helper 的那个帧**。实测把 `cur` 改写到了测试函数帧上 —— 看着「生效了」，但 helper 内部的业务调用与调用方的语义并不相同。结论：**身份切换一律内联**；`makeVault` / `fund` 这类 helper 可以自己 `SetRealm`，但那只在它们的业务调用同帧时成立。
+
+**② `SetRealm` 会把当前帧的 `cur` 变量一并改写成被切换的身份。**
+
+同一个函数里：
+
+```go
+sv.Fields[0].V = gno.StringValue(currRealmAddr)   // cur.addr
+sv.Fields[1].V = gno.StringValue(currRealmPkgPath) // cur.pkgPath
+```
+
+实测：`testing.SetRealm(NewUserRealm(alice))` 之后，同一帧里 `cur.Address()` 从 realm 地址变成了 `alice`。
+
+于是 `testing.IssueCoins(cur.Address(), …)` 会把押金发给测试身份而不是金库，而 `Deposit` 只记账不转账，**当场看不出问题**；直到 `Withdraw` 真要转账，才报
+
+```
+panic: source address g1rhgm6z… has ; cannot send 100ugnot
+```
+
+正确写法是从包路径派生：`testing.IssueCoins(chain.PackageAddress(realmPath), …)`。
+
+**③ `GetContext()` 不返回 `CurrentRealm`。**
+
+```go
+func GetContext() Context {
+    originCaller, origSend… := getContext()
+    return Context{OriginCaller, OriginSend, OriginSpend, ChainID, Height, Time} // 没有 CurrentRealm
+}
+```
+
+字段在结构体里，但从不填充。所以 `SetOriginSend` / `SetHeight` / `SetContext` 这些「读-改-写」的辅助函数回写时会把这一个字段写成零值。凡是调用过它们，之后都要重新 `SetRealm` 一次。
+
+反过来，`advance`（只改 `Time` 再 `SetContext`）之后 identity override 仍在 `ctx.RealmFrames` 里，不会被清掉 —— 但测试里仍然显式重设，不依赖这个细节。
+
+**④ 一条经验：`revive` 里的跨 realm panic 可以正常捕获**，`fmt.Sprintf("%v", r)` 得到的就是 panic 文案本身（与官方 `examples/gno.land/r/tests/vm/tests_test.gno` 一致），可以精确比较 —— 这对「断言 panic 文案与文档一致」很有用，不必用 Contains 放过措辞变化。
+
+---
+
 ## A 区 · 阻塞项
 
 | # | 问题 | 状态 |
