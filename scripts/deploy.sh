@@ -39,7 +39,7 @@ GAS_FEE="${GAS_FEE:-1000000ugnot}"
 # 实测：本包 addpkg 模拟消耗 29,130,499 gas，gnokey 建议 30,587,024（含 5% 余量）。
 # 取 40,000,000 留 30% 缓冲 —— 上限本身不影响扣费（gas fee 按实际使用量结算），
 # 但设小了会直接 out of gas，交易失败且手续费照扣。
-GAS_WANTED="${GAS_WANTED:-40000000}"
+GAS_WANTED="${GAS_WANTED:-60000000}"
 MAX_DEPOSIT="${MAX_DEPOSIT:-200000000ugnot}"
 
 SIMULATE="test"

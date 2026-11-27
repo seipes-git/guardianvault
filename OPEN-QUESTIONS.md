@@ -339,6 +339,47 @@ func GetContext() Context {
 
 ---
 
+### F21 · 覆盖部署会重置 realm 状态，不是热替换（源码 + 实测）
+
+**结论**：对 private 包重复 `addpkg`，代码会被替换，但**该 realm 的全局变量回到零值**，旧对象被孤立。所以「先部署、后造数据」，不能反过来。
+
+**源码依据**（`gno.land/pkg/sdk/vm/keeper_inert.go`，`EnablePackage` 的替换分支注释原文）：
+
+> `runMemPackage` takes its fresh-package branch when `MachineOptions.PkgPath` is empty, so it silently rebuilds the node and package value over B's **and orphans B's realm objects**.
+
+即替换路径重新运行 MemPackage 的 fresh-package 分支，重建包节点与包对象，旧 realm 对象不再被引用。`keeper.go` 里没有任何「保留旧状态」的分支。
+
+**实测**（onyx-1，2026-11-27）：
+
+| 时点 | 操作 | 渲染结果 |
+|---|---|---|
+| 高度 1451932/1451936 | 建 vault 0 并存入 1000000 ugnot | 索引页显示 1 个金库、余额 1000000 |
+| 高度 1453640 | 以 0.2.0 覆盖部署 | 索引页显示 `No vaults yet`，`vaults` 归零 |
+| 高度 1453676+ | 重建 vault 0/1 | 恢复正常 |
+
+**运营含义**：
+
+1. 演示数据必须在**最后一次部署之后**创建；
+2. 覆盖前存入的 ugnot 仍在 realm 地址上（banker 余额不动），但新代码里没有金库指向它，等于不可取回 —— 这是 private 重部署权的固有代价；
+3. 反过来说，部署者也**不能**通过覆盖把别人的钱转走：他能做的是把账本清空（资金被孤立），做不到归自己。两者都要如实写进 README，不能只写「可以原地更新」这一半。
+
+---
+
+### F22 · gnoweb 原样输出 Markdown 链接，相对路径会 404（实测）
+
+**结论**：在 `Render` 里写 `[#0](0)`，gnoweb 输出的 HTML 是 `<a href="0">`，浏览器按当前 URL 解析成 `/r/<addr>/0`，返回 **404**。正确写法是绝对路径 `/r/<addr>/vault:0`（实测 200）。
+
+**实测**：
+
+| 链接目标 | HTTP |
+|---|---|
+| `/r/g1rq2w5m…/vault:0` | 200 |
+| `/r/g1rq2w5m…/vault0` | 404 |
+
+**实现**：`render.gno` 里保留常量 `realmPath`，`indexLink()` 用 `strings.TrimPrefix(realmPath, "gno.land/")` 拼出 `/r/...`，详情链接在其后加 `:<id>`。顺带一个副作用：`realmPath` 从测试文件搬到生产代码后，测试里的 `chain.PackageAddress(realmPath)` 共用同一常量，不会再出现两处路径不一致。
+
+---
+
 ## A 区 · 阻塞项
 
 | # | 问题 | 状态 |
@@ -380,6 +421,7 @@ func GetContext() Context {
 | D8 | 阈值由调用方显式传入，只约束 `1 <= threshold <= len(guardians)`；**不写死常量、不按人数自动推导、也不设强制下界** | 见下方「D8 的取舍」 | 已确认（2026-11-27） |
 | D9 | 新增 `AddGuardian(cur, id, guardian)`：仅 owner、仅 `ACTIVE`，只追加、不改阈值；**不提供对称的 `RemoveGuardian`** | 加人是高频操作，而 `SetGuardians` 要求整份名单重抄（抄错一个就是永久性配置错误）；追加只让 N 变大、`threshold <= N` 恒成立，只会让凑票更容易；删除会把 N 减到低于 M，属永久死锁方向，必须与阈值一起提交 | 已确认（2026-11-27） |
 | D10 | 链上包路径定为 `gno.land/r/g1rq2w5m…/vault`，且 `gnomod.toml` 带 `private = true` | 公开包上链即永久冻结（F19），而 W4 要修 bug、W5 要改 `render.gno`，必须能覆盖同一地址。`private` 只约束「谁能重部署」，不限制调用与源码读取；代价是 gnoweb 显示一枚 private 标记，已在 README §10 如实写明 | 已确认（2026-11-27） |
+| D11 | 界面的四个展示决定：双单位余额、按距离取精度的倒计时、`Active/Recovering/Unprotected` 三态标签、按角色列可执行动作 | 前三条服务于「陌生人 30 秒看懂」：单位换算不必心算、倒计时直接回答「我还有多久能否决」、`Unprotected` 避免把 `threshold 0 of 0` 摊给用户。第四条是限制而非选择 —— `Render` 拿不到调用者身份，个性化不可实现，只能按角色列（DESIGN §6.8）。细节见 README §8 | 已确认（2026-11-27） |
 
 ### D6 的口径（用户原话，作为范围定义，不再讨论）
 

@@ -44,10 +44,8 @@ var pool = []address{
 
 // ---- Test helpers ----
 
-// realmPath is the on-chain path of this package; it must match the module in
-// gnomod.toml. It is used to derive the realm address instead of cur.Address(),
-// which points at the EOA once SetRealm has run.
-const realmPath = "gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault"
+// realmPath is declared in render.gno. Tests derive the realm address from it
+// instead of cur.Address(), which points at the EOA once SetRealm has run.
 
 // Identity switches must call testing.SetRealm inline: its scope is the calling
 // frame, so wrapping it in a helper makes it apply to the wrong frame. It must

@@ -114,7 +114,7 @@ guardianvault/
 ### 4.2 分层与调用方向
 
 ```
-Render（只读，Readonly banker）
+Render（只读：只读内存状态，不碰 banker，也拿不到调用者身份）
    ↑
 对外 crossing 函数（vault.gno）—— 唯一鉴权点
    ↑
@@ -306,13 +306,20 @@ func Execute(cur realm, id int) {
 
 ```gno
 func Render(path string) string {
-    rb := banker.NewReadonlyBanker()   // 只读无需 realm 权能
-    if path == "" { return renderIndex(rb) }
+    if path == "" { return renderIndex() }
     n, err := strconv.Atoi(path)
-    if err != nil || n < 0 || n >= len(vaults) { return "not found" }
-    return renderVault(rb, vaults[n])
+    if err != nil { return renderVaultNotFound(path) }
+    return renderVault(n)
 }
 ```
+
+三个约束决定了这个签名：
+
+1. **拿不到调用者。** `Render` 没有 `cur` 参数，无法知道浏览者是谁，因此「你能做什么」只能按角色列出（owner / guardian / anyone），不能给出个性化结论。这是 gnoweb 渲染函数的固有限制，不是取舍。
+2. **不碰 banker。** 所有余额来自内部记账 `Vault.Balance`；链上只有 realm 地址的合计余额，无法按金库拆分（F2）。`Render` 因此是纯内存读取，不构造任何 banker。
+3. **链接必须写绝对路径。** gnoweb 原样输出 markdown 的链接目标，相对路径 `0` 会被浏览器解析成 `/r/<addr>/0` 而 404；正确形式是 `/r/<addr>/vault:0`（F22）。
+
+视图分两块：索引页给全景（几个金库、余额、状态、正在恢复的还剩多久），详情页给单库（资金、守护人及逐人投票、恢复剩余时间与到期时刻、按角色的可执行动作）。状态标签不直接用枚举值，而是 `Active` / `Recovering` / `Unprotected` —— 第三个专指「已被恢复过、守护人已清空」，避免把 `threshold 0 of 0` 展示给用户。
 
 ---
 

@@ -307,42 +307,59 @@ vault.
 
 ## 8. Render
 
-gnoweb renders Markdown directly, so the vault has a UI with no frontend.
+gnoweb renders Markdown directly, so the vault has a UI with no frontend. Both
+screens below are real output from the deployed realm.
 
-`Render("")` — index of all vaults with a one-line status each.
-
-`Render("<id>")` — one vault:
-
-```
-# Vault #0
-
-Owner:       g1owner…
-Backup:      g1backup…   (the only address a recovery can pay)
-Guardians:   g1a…, g1b…, g1c…
-Threshold:   2 of 3
-Window:      72h
-Balance:     12.5 GNOT
-
-RECOVERY IN PROGRESS
-  Requested by:  g1stranger…
-  Elapsed:       18h 12m / 72h
-  Votes:         1 / 2
-  -> Executable in 53h 48m. The owner can veto at any time.
-```
-
-A completed recovery renders as a terminal state, not as an empty vault:
+**Index** (`Render("")`) answers "how many vaults, what state is each in, how long
+until the open recovery expires":
 
 ```
-# Vault #0
+## Vaults
 
-Recovered 1 time. Last: 2026-12-02 11:04 UTC
-Ownership transferred to: g1backup…
-Balance: 0 GNOT
-Guardians: (cleared — the new owner must re-enroll)
+**2 vaults** · 2.5 GNOT locked · 1 recovering
 
-This vault was recovered. If you are the new owner, register fresh guardians
-before depositing again.
+| Vault | Owner | Balance | State | Recovery |
+| --- | --- | --- | --- | --- |
+| [#0](/r/g1rq…/vault:0) | `g1rq2w5m…xqx0` | 2 GNOT | Active | — |
+| [#1](/r/g1rq…/vault:1) | `g1rq2w5m…xqx0` | 0.5 GNOT | Recovering | 1 of 2 votes · 59m left |
 ```
+
+**Detail** (`Render("<id>")`) answers "who opened the recovery, how many votes are
+in, how many are missing, can I execute it":
+
+```
+# Vault #1
+
+**Recovering.** A recovery is open: 1 of 2 votes, 59m 39s left.
+
+## Recovery in progress
+
+**1 more vote needed** to reach the threshold of 2.
+
+| Field | Value |
+| --- | --- |
+| Requested by | `g1ukd3cp…yah9` |
+| Votes | 1 of 2 required |
+| Window | **59m 39s left** · ends 2026-11-27 16:19 UTC |
+
+## What you can do
+
+| If you are | You can |
+| --- | --- |
+| the owner | `CancelRecovery` — veto it and reset the votes |
+| a guardian who has not voted | `Vote` |
+| anyone | `Execute` once the threshold is met and the window has elapsed |
+| — | no withdrawals, no configuration changes until this ends |
+```
+
+Four concrete decisions:
+
+| Decision | Reason |
+|---|---|
+| Balance shown in both units (`0.5 GNOT (500,000 ugnot)`) | One is the human unit, the other is the exact on-chain figure; a reviewer should not have to do arithmetic |
+| Countdown precision follows distance (`2d 3h` / `59m 39s`) plus the absolute expiry | This line is the only thing a user checks to decide whether they still have time to veto; a fixed precision prints noise like `0h 59m` |
+| State labels `Active` / `Recovering` / `Unprotected` | The third means "already recovered, guardians cleared" so `threshold 0 of 0` is never shown to a user |
+| "What you can do" lists roles instead of deciding for the viewer | `Render` receives no caller identity, so listing by role is the only honest form |
 
 The public countdown is the product, not a detail. Anyone with a browser can see
 that a recovery is in progress. An owner who has lost a key but still has any
@@ -358,8 +375,9 @@ connected device can notice and veto.
 |---|---|
 | Realm path | `gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault` |
 | Browser | <https://onyx.testnets.gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault> |
-| On-chain code version | `0.1.0` (every rendered page footer shows `Live code:`, so it can be matched against a commit) |
+| On-chain code version | `0.2.0` (every rendered page footer shows `Live code:`, so it can be matched against a commit) |
 | First deployment | 2026-11-27, block 1451853, activated after gpao approval |
+| Demo data on chain | Vault #0 (2 of 3, 72 hours, 2 GNOT) and #1 (2 of 2, 1 hour, 0.5 GNOT, **recovery in progress**) |
 
 Code status:
 
@@ -383,6 +401,21 @@ Code status:
   `TestBalanceIsolation`, `TestSecondRecovery`), and restoring them turns the
   suite green again. The tests check behaviour rather than restating the
   implementation.
+- Both views in §8 were checked on the real gnoweb: tables, headings and code
+  spans render correctly, and the index links point at `/r/<addr>/vault:<id>`
+  and return 200.
+
+**A redeploy resets the realm state.** The replacement path re-runs the
+fresh-package branch of `AddPackage`, which orphans the previous realm objects
+(`keeper_inert.go`: "orphans B's realm objects"), so globals go back to their zero
+values. Measured twice; `vaults` was empty after each redeploy. Consequences:
+
+- Demo data must be created **after the final deploy**, otherwise the page is
+  empty;
+- ugnot deposited before a redeploy stays at the realm address, but no vault in
+  the new code points at it, so it becomes unreachable. That is the inherent cost
+  of the `private` redeploy right, and the reason this project treats it as a
+  development-time mechanism to be abandoned at submission.
 
 ## 10. Development and deployment
 
@@ -403,7 +436,7 @@ sh scripts/deploy.sh             # first deployment
 sh scripts/deploy.sh --update    # overwrite the existing package, same URL
 ```
 
-The four constraints below were **established by actually running against the
+The five constraints below were **established by actually running against the
 chain**, not by reading docs. Violating any of them is rejected, and the error
 messages do not make the cause obvious:
 
@@ -422,6 +455,12 @@ messages do not make the cause obvious:
    seconds. While approval is pending the previous version keeps serving, so an
    update causes no downtime. This is also why deployment was pulled forward to
    W3: it depends on an external process and must not be left until the last day.
+5. **A redeploy resets the realm state; it is not a hot swap.** The replacement
+   path re-runs the fresh-package branch of `AddPackage`, which orphans the
+   previous realm objects (`keeper_inert.go`: `orphans B's realm objects`) and
+   leaves globals at their zero values. The order must therefore be "deploy
+   first, then create demo data"; the other way round yields an empty page while
+   the ugnot stays at the realm address with nothing able to reach it.
 
 One more trap worth naming: `addpkg` collects its source directory with **no
 filter for `_test.gno`** (`gnovm/pkg/gnolang/mempackage.go:744` literally reads

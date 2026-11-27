@@ -227,43 +227,58 @@ GuardianVault 针对的故障是**私钥丢失或不可访问**：助记词没�
 
 ## 8. Render 视图
 
-gnoweb 直接渲染 Markdown，所以这个金库有界面，但没有前端。
+gnoweb 直接渲染 Markdown，所以这个金库有界面，但没有前端。两屏都是线上真实输出。
 
-`Render("")` —— 全部金库的索引，每个一行状态。
-
-`Render("<id>")` —— 单个金库：
+**索引页**（`Render("")`）回答「有几个金库、各是什么状态、正在恢复的还剩多久」：
 
 ```
-# Vault #0
+## Vaults
 
-Owner:       g1owner…
-Backup:      g1backup…   （恢复唯一可付往的地址）
-Guardians:   g1a…, g1b…, g1c…
-Threshold:   2 of 3
-Window:      72h
-Balance:     12.5 GNOT
+**2 vaults** · 2.5 GNOT locked · 1 recovering
 
-恢复进行中
-  发起人：  g1stranger…
-  已过：    18h 12m / 72h
-  票数：    1 / 2
-  → 距可执行 53h 48m。主人随时可以否决。
+| Vault | Owner | Balance | State | Recovery |
+| --- | --- | --- | --- | --- |
+| [#0](/r/g1rq…/vault:0) | `g1rq2w5m…xqx0` | 2 GNOT | Active | — |
+| [#1](/r/g1rq…/vault:1) | `g1rq2w5m…xqx0` | 0.5 GNOT | Recovering | 1 of 2 votes · 59m left |
 ```
 
-已完成的恢复渲染成一个终态，而不是一个空金库：
+**详情页**（`Render("<id>")`）回答「谁在申请恢复、投了几票、还差几票、我能不能执行」：
 
 ```
-# Vault #0
+# Vault #1
 
-已恢复 1 次。最近一次：2026-12-02 11:04 UTC
-所有权已移交：g1backup…
-余额：0 GNOT
-守护人：（已清空——新主人需重新登记）
+**Recovering.** A recovery is open: 1 of 2 votes, 59m 39s left.
 
-本金库已被恢复。若你是新主人，请在再次存款前重新登记守护人。
+## Recovery in progress
+
+**1 more vote needed** to reach the threshold of 2.
+
+| Field | Value |
+| --- | --- |
+| Requested by | `g1ukd3cp…yah9` |
+| Votes | 1 of 2 required |
+| Window | **59m 39s left** · ends 2026-11-27 16:19 UTC |
+
+## What you can do
+
+| If you are | You can |
+| --- | --- |
+| the owner | `CancelRecovery` — veto it and reset the votes |
+| a guardian who has not voted | `Vote` |
+| anyone | `Execute` once the threshold is met and the window has elapsed |
+| — | no withdrawals, no configuration changes until this ends |
 ```
 
-公开倒计时是产品本身，不是细节。任何人打开链接就能看到有人在申请恢复。一个丢了私钥但手边还有任意一台联网设备的主人，就能看见并否决。
+四个具体决定：
+
+| 决定 | 理由 |
+|---|---|
+| 余额同时给 GNOT 与 ugnot（`0.5 GNOT (500,000 ugnot)`） | 前者是人的单位，后者是链上真实数值，评委核对时不必心算 |
+| 倒计时按距离取精度（`2d 3h` / `59m 39s`），并给出到期时刻 | 用户判断「还有多久能否决」只看这一行；固定精度会同时出现 `0h 59m` 这种噪声 |
+| 状态标签用 `Active` / `Recovering` / `Unprotected` | 第三个专指「已被恢复、守护人已清空」，不把 `threshold 0 of 0` 直接摊给用户 |
+| 「你能做什么」按角色列，不判断浏览者 | `Render` 拿不到调用者身份，无法个性化；按角色列是唯一诚实的写法 |
+
+公开倒计时是产品本身，不是细节：任何人打开链接就能看见有人在申请恢复。丢了私钥但手边还有任意一台联网设备的主人，就能及时否决。
 
 ---
 
@@ -275,8 +290,9 @@ Balance:     12.5 GNOT
 |---|---|
 | Realm 路径 | `gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault` |
 | 浏览地址 | <https://onyx.testnets.gno.land/r/g1rq2w5mqrlw8lnjlnsqcwf4kxejs2jxqgplxqx0/vault> |
-| 链上代码版本 | `0.1.0`（每个渲染页脚都显示 `Live code:`，可与仓库 commit 对齐） |
+| 链上代码版本 | `0.2.0`（每个渲染页脚都显示 `Live code:`，可与仓库 commit 对齐） |
 | 首次部署 | 2026-11-27，区块高度 1451853，gpao 审批通过后激活 |
+| 链上演示数据 | 金库 #0（2 of 3，72 小时，2 GNOT）、#1（2 of 2，1 小时，0.5 GNOT，**恢复进行中**） |
 
 代码状态：
 
@@ -285,6 +301,12 @@ Balance:     12.5 GNOT
 - 完整恢复流程（发起 → 满票 → 窗口到期 → 移交）在真实链上无法加速：窗口下限是 1 小时，测试网不接受伪造时间。该路径在单元测试中用 `testing.SetContext` 推进区块时间验证通过，不靠人肉等待。
 - §7 的 14 条用例已全部落地为 `_test.gno`，加冒烟测试共 **15 条**，`gno test -v` 可逐条查看。其中第 13、14 条覆盖的是「多个金库共用 realm 地址」与「恢复后能否再用」，前 12 条各自只建一个金库，测不到这两类问题。
 - 做过**变异验证**：分别去掉 `Vote` 的重复投票检查、`Execute` 的窗口检查、`Execute` 的恢复计数，以及让取款付错金库的余额，六条测试立刻失败（`TestDuplicateVote`、`TestWindowNotElapsed`、`TestFailedExecuteRollsBack`、`TestExecuteHandsOverOwnership`、`TestBalanceIsolation`、`TestSecondRecovery`），改回即恢复全绿。这说明这些测试确实在检验行为，而不是在复述实现。
+- §8 的两个视图已在真实 gnoweb 上核对：表格、标题、代码段全部正常渲染，索引页的详情链接指向 `/r/<addr>/vault:<id>` 且返回 200。
+
+**覆盖部署会重置 realm 状态**：`Execute`/`AddPackage` 的替换路径走 fresh-package 分支，旧 realm 对象被孤立（`keeper_inert.go` 注释原文 "orphans B's realm objects"），实测两次覆盖后 `vaults` 均归零。因此：
+
+- 演示数据必须在**最后一次部署之后**创建，否则界面会是空的；
+- 覆盖前已存入的 ugnot 仍留在 realm 地址上，但新代码里没有任何金库指向它，等于不可取回。这是 `private` 重部署权的固有代价，也是本项目把它定位为开发期机制、投稿后不再动用的原因。
 
 ## 10. 本地开发与部署
 
@@ -305,11 +327,12 @@ sh scripts/deploy.sh             # 首次部署
 sh scripts/deploy.sh --update    # 覆盖已有包，链接不变
 ```
 
-四条约束都是**在链上实测得出**的，不是照文档猜的 —— 违反任一条都会被链拒绝，且报错文案不直观：
+五条约束都是**在链上实测得出**的，不是照文档猜的 —— 违反任一条都会被链拒绝，且报错文案不直观：
 
 1. **包路径只能是 `gno.land/r/<自己的地址>/<name>`。** onyx 自创世块起启用 `r/sys/names` 校验，`gno.land/r/dev/...` 这类公共前缀一律拒绝。
 2. **包名必须等于路径最后一段。** 路径叫 `vault`，`package` 就必须是 `vault`，否则 `gno lint` 直接拦下。
 3. **`gnomod.toml` 必须带 `private = true` 才能原地更新。** 链上没有 `updatepkg`；`sdk/vm/keeper.go:894` 的重部署判定是「只有 private 包允许被覆盖」，公开包上链即永久冻结。`private` 的语义仅限「谁可以重部署」，由部署者地址绑定：不限制任何人调用，也不限制源码读取。
 4. **提交后包处于 inert 状态，要等 gpao 审批才激活。** 实测 25–60 秒；未激活期间旧版本继续对外服务，因此更新不会造成停机。这也是本项目把部署提前到 W3 的原因 —— 它依赖外部进程，不能押到截止前一天。
+5. **覆盖部署会清空 realm 状态，不是热替换。** 替换路径重新运行 MemPackage 的 fresh-package 分支，旧 realm 对象被孤立，全局变量回到零值（`keeper_inert.go` 注释原文：`orphans B's realm objects`）。所以顺序必须是「先部署、后造演示数据」；反过来会得到一张空页面，而链上余额仍留在 realm 地址上无人可取。
 
 另有一个容易踩的细节：`addpkg` 打包源目录时**不过滤 `_test.gno`**（`gnovm/pkg/gnolang/mempackage.go:744` 的注释就是 `// include all files.`）。直接指向仓库根目录会把测试文件一起上链，多付存储押金。`deploy.sh` 先复制出一个只含 `gnomod.toml` 与生产 `.gno` 的暂存目录，再打包。
