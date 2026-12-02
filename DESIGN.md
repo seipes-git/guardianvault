@@ -102,8 +102,8 @@ guardianvault/
 ├── payment.gno              # 收付款薄封装（唯一 import unsafe 的地方）
 ├── guardianvault_test.gno   # 测试；W4 扩至 README §7 的 14 条用例
 ├── scripts/deploy.sh        # onyx-1 部署 / 覆盖更新（含暂存目录与被拒原因注释）
-├── README.md                # 中文工作版
-├── README.en.md             # 英文投稿底稿
+├── README.md                # 英文版（投稿主文档）
+├── README.zh-CN.md          # 中文版
 └── OPEN-QUESTIONS.md        # 技术事实与决策记录
 ```
 
